@@ -3,7 +3,7 @@ mod commands;
 use commands::*;
 use std::{error::Error, path::Path, time::Instant};
 use clap::Parser;
-use workfree_rust::{ Worktree };
+use workfree_rust::{ Worktree, WorktreeErr, WorktreeStorage };
 
 #[cfg(target_os = "linux")]
 fn peak_rss_kb() -> u64 {
@@ -39,11 +39,17 @@ fn main() {
             match Worktree::list(path.as_deref().map(Path::new)) {
                 Ok(wts) => {
                     println!("{}", wts.len());
-                    for wt in wts {
+                    let wts_storage_used: Vec<Result<WorktreeStorage, WorktreeErr>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || w.storage_used())).collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                    for (i, wt) in wts.into_iter().enumerate() {
                         let main_tag = if wt.is_main() { "(MAIN)" } else { "" };
                         let branch_display = wt.branch.as_deref().unwrap_or("(DETACHED)");
 
-                        let full_storage = match wt.storage_used() {
+                        let Some(wt_storage_used) = wts_storage_used.get(i) else { continue };
+                        let full_storage = match wt_storage_used {
                             Ok(storage) => format!("{} bytes", storage.full),
                             Err(e) => {
                                 if let Some(source) = e.source() {
