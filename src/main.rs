@@ -49,6 +49,7 @@ fn main() {
                         let branch_display = wt.branch.as_deref().unwrap_or("(DETACHED)");
 
                         let Some(wt_storage_used) = wts_storage_used.get(i) else { continue };
+
                         let full_storage = match wt_storage_used {
                             Ok(storage) => format!("{} bytes", storage.full),
                             Err(e) => {
