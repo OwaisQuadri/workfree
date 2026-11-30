@@ -1,8 +1,4 @@
 use std::{collections::HashSet, path::{Path, PathBuf}, process::Command};
-#[cfg(not(target_os = "macos"))]
-use std::os::unix::fs::MetadataExt;
-#[cfg(target_os = "macos")]
-use std::{io, os::fd::AsRawFd};
 
 use thiserror::Error;
 use std::io::ErrorKind;
@@ -36,6 +32,37 @@ impl Worktree {
 
         #[cfg(target_os = "macos")]
         fn walk_macos(dir: &Path, usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>, buf: &mut [u8]) -> Result<(), WorktreeErr> {
+
+            use std::{io, os::fd::AsRawFd};
+
+            trait ReadableFromBuffer {
+                fn read(pos: usize, buf: &[u8]) -> Self;
+            }
+            impl ReadableFromBuffer for i32 {
+                fn read(pos: usize, buf: &[u8]) -> Self {
+                    Self::from_ne_bytes(buf[pos .. pos + size_of::<Self>()].try_into().unwrap())
+                }
+            }
+            impl ReadableFromBuffer for u32 {
+                fn read(pos: usize, buf: &[u8]) -> Self {
+                    Self::from_ne_bytes(buf[pos .. pos + size_of::<Self>()].try_into().unwrap())
+                }
+            }
+            impl ReadableFromBuffer for i64 {
+                fn read(pos: usize, buf: &[u8]) -> Self {
+                    Self::from_ne_bytes(buf[pos .. pos + size_of::<Self>()].try_into().unwrap())
+                }
+            }
+            impl ReadableFromBuffer for u64 {
+                fn read(pos: usize, buf: &[u8]) -> Self {
+                    Self::from_ne_bytes(buf[pos .. pos + size_of::<Self>()].try_into().unwrap())
+                }
+            }
+
+            const FILE: u32 = 1;
+            const DIR: u32 = 2;
+            const LINK: u32 = 5;
+
             let dir_file = std::fs::File::open(dir).map_err(|e| WorktreeErr::StorageMeasurementError { path: dir.to_path_buf(), source: e })?;
             let mut attrlist = libc::attrlist {
                 bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -49,6 +76,7 @@ impl Worktree {
             };
 
             let mut subdirs: Vec<PathBuf> = Vec::new();
+
 
             loop {
                 let mut n = unsafe {
@@ -71,12 +99,9 @@ impl Worktree {
                 while n > 0 {
                     let pos = position;
 
-                    let len = u32::from_ne_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
-                    let obj_type = u32::from_ne_bytes(buf[pos + 36 .. pos + 40].try_into().unwrap());
-                    // println!("obj_type = {obj_type}");
-                    const FILE: u32 = 1;
-                    const DIR: u32 = 2;
-                    const LINK: u32 = 5;
+                    let len = u32::read(pos, buf) as usize;
+                    let objtype_pos: usize = pos + 36;
+                    let obj_type = u32::read(objtype_pos, buf);
 
                     position += len;
                     n -= 1;
@@ -84,22 +109,28 @@ impl Worktree {
                     match obj_type {
                         FILE | LINK => {
                             // check link count
-                            let link_count = u32::from_ne_bytes(buf[pos + 48 .. pos + 52].try_into().unwrap());
+                            let linkcount_pos = pos + 48;
+                            let link_count = u32::read(linkcount_pos, buf);
                             if link_count > 1 { 
-                                let dev = i32::from_ne_bytes(buf[pos + 32 .. pos + 36].try_into().unwrap()) as u64;
-                                let ino = u64::from_ne_bytes(buf[pos + 40 .. pos + 48].try_into().unwrap());
+                                let dev_pos = pos + 32;
+                                let dev = i32::read(dev_pos, buf) as u64;
+                                let ino_pos = pos + 40;
+                                let ino = u64::read(ino_pos, buf);
                                 if !skip.insert((dev, ino)) { continue }
                             }
-                            let allocated = i64::from_ne_bytes(buf[pos + 52 .. pos + 60 ].try_into().unwrap());
+                            let allocated_pos = pos + 52;
+                            let allocated = i64::read(allocated_pos, buf);
                             usage.full += u64::try_from(allocated).unwrap();
                         },
                         DIR => {
                             use std::os::unix::ffi::OsStrExt;
                             use std::ffi::OsStr;
 
-                            let name_offset = i32::from_ne_bytes(buf[pos + 24 .. pos + 28].try_into().unwrap());
-                            let name_len = u32::from_ne_bytes(buf[pos + 28 .. pos + 32].try_into().unwrap());
-                            let name_start = pos + 24 + name_offset as usize;
+                            let nameoffset_pos = pos + 24;
+                            let name_offset = i32::read(nameoffset_pos, buf);
+                            let namelen_pos = pos + 28;
+                            let name_len = u32::read(namelen_pos, buf);
+                            let name_start = nameoffset_pos + name_offset as usize;
                             let name_end = name_start + name_len as usize - 1;
                             let name = OsStr::from_bytes(&buf[name_start .. name_end]);
                             subdirs.push(dir.join(name));
@@ -117,6 +148,9 @@ impl Worktree {
 
         #[cfg(not(target_os = "macos"))]
         fn walk(dir: &Path, usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>) -> Result<(), WorktreeErr> {
+
+            use std::os::unix::fs::MetadataExt;
+
             for entry in std::fs::read_dir(dir).map_err(|e| WorktreeErr::StorageMeasurementError {path: dir.to_path_buf(), source: e})? {
                 let entry = entry.map_err(|e| WorktreeErr::StorageMeasurementError {path: dir.to_path_buf(), source: e})?;
                 let meta = entry.metadata().map_err(|e| WorktreeErr::StorageMeasurementError {path: entry.path(), source: e})?;
