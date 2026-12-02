@@ -10,14 +10,14 @@ pub struct Worktree {
 }
 
 pub struct WorktreeStorage{
-    pub full: u64,
+    pub allocated: u64,
     pub private: u64,
 }
 impl WorktreeStorage {
-    fn new(full: u64, private: u64) -> Self {
-        Self { full, private }
+    fn new(allocated: u64, private: u64) -> Self {
+        Self { allocated, private }
     }
-    pub fn storage_saved(&self) -> u64 { self.full - self.private }
+    pub fn storage_saved(&self) -> u64 { self.allocated - self.private }
 }
 
 impl Worktree {
@@ -72,20 +72,22 @@ impl Worktree {
                 volattr: 0,
                 dirattr: 0,
                 fileattr: libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE,
-                forkattr: 0
+                forkattr: libc::ATTR_CMNEXT_PRIVATESIZE
             };
 
             let mut subdirs: Vec<PathBuf> = Vec::new();
 
 
             loop {
+                let options = libc::FSOPT_ATTR_CMN_EXTENDED as u64;
                 let mut n = unsafe {
                     libc::getattrlistbulk(
                         dir_file.as_raw_fd(),
                         &mut attrlist as *mut _ as *mut libc::c_void,
                         buf.as_mut_ptr() as *mut libc::c_void,
                         buf.len(),
-                        0)
+                        options
+                        )
                 };
 
                 if n == -1 {
@@ -120,7 +122,15 @@ impl Worktree {
                             }
                             let allocated_pos = pos + 52;
                             let allocated = i64::read(allocated_pos, buf);
-                            usage.full += u64::try_from(allocated).unwrap();
+                            usage.allocated += u64::try_from(allocated).unwrap();
+                            let private_attr_word = u32::read(pos + 20, buf);
+                            let private_value: i64 = if private_attr_word & libc::ATTR_CMNEXT_PRIVATESIZE == 0 {
+                                allocated
+                            } else {
+                                let private_pos = pos + 60;
+                                i64::read(private_pos, buf)
+                            };
+                            usage.private += u64::try_from(private_value).unwrap();
                         },
                         DIR => {
                             use std::os::unix::ffi::OsStrExt;
@@ -163,7 +173,7 @@ impl Worktree {
                         if !skip.insert(id) { continue }
                     }
 
-                    usage.full += meta.blocks() * 512;
+                    usage.allocated += meta.blocks() * 512;
                 } 
             }
             Ok(())

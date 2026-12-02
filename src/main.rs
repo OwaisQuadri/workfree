@@ -38,20 +38,26 @@ fn main() {
         Command::List { path } => {
             match Worktree::list(path.as_deref().map(Path::new)) {
                 Ok(wts) => {
-                    println!("{}", wts.len());
                     let wts_storage_used: Vec<Result<WorktreeStorage, WorktreeErr>> = std::thread::scope(|s| {
                         let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || w.storage_used())).collect();
                         handles.into_iter().map(|h| h.join().unwrap()).collect()
                     });
 
                     for (i, wt) in wts.into_iter().enumerate() {
-                        let main_tag = if wt.is_main() { "(MAIN)" } else { "" };
+                        if !wt.path.exists() { continue }
+                        let is_main: bool = wt.is_main();
+                        let main_tag = if is_main { "(MAIN)" } else { "" };
                         let branch_display = wt.branch.as_deref().unwrap_or("(DETACHED)");
 
                         let Some(wt_storage_used) = wts_storage_used.get(i) else { continue };
 
-                        let full_storage = match wt_storage_used {
-                            Ok(storage) => format!("{} bytes", storage.full),
+                        let allocated_storage = match wt_storage_used {
+                            Ok(storage) => {
+                                let saved_storage = storage.allocated - storage.private;
+                                let percent_saved: f64 = saved_storage as f64 / storage.allocated as f64;
+                                let saved_txt = if is_main { "".to_owned() } else { format!(", saved {} bytes ({})", saved_storage, percent_saved)};
+                                format!("allocated {} bytes, private {} bytes{}", storage.allocated, storage.private, saved_txt)
+                            },
                             Err(e) => {
                                 if let Some(source) = e.source() {
                                     format!("size unknown: {}", source)
@@ -65,7 +71,7 @@ fn main() {
                             branch_display,
                             wt.path.display(),
                             main_tag,
-                            full_storage
+                            allocated_storage
                         );
                     }
                 },

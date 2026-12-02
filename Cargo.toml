@@ -11,3 +11,6 @@ thiserror = "2.0.21"
 [[bin]]
 name = "wf"
 path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-services = { version = "0.3.2", features = ["std", "FSEvents"], default-features = false }
