@@ -1,4 +1,11 @@
-use std::{collections::HashSet, path::{Path, PathBuf}, process::Command};
+use std::{collections::{HashMap, HashSet}, fs::create_dir_all, path::{Path, PathBuf}, process::Command, sync::mpsc::Sender, time::Duration};
+
+use dispatch2::DispatchQueue;
+use libc::{c_void, uuid_t};
+use objc2_core_foundation::{CFArray, CFString};
+use objc2_core_services::{ConstFSEventStreamRef, FSEventStreamContext, FSEventStreamCreate, FSEventStreamEventFlags, FSEventStreamEventId, FSEventStreamInvalidate, FSEventStreamRelease, FSEventStreamSetDispatchQueue, FSEventStreamStart, FSEventStreamStop, kFSEventStreamCreateFlagNone, kFSEventStreamEventFlagHistoryDone};
+use serde::{Deserialize, Serialize};
+use std::{ptr::NonNull, fs::metadata, os::unix::fs::MetadataExt, time::SystemTime};
 
 use thiserror::Error;
 use std::io::ErrorKind;
@@ -9,6 +16,7 @@ pub struct Worktree {
     is_main: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy)]
 pub struct WorktreeStorage{
     pub allocated: u64,
     pub private: u64,
@@ -30,10 +38,8 @@ impl Worktree {
         let mut wt_storage = WorktreeStorage::new(0, 0);
         let mut skip: HashSet<(u64, u64)> = HashSet::new();
 
-        #[cfg(target_os = "macos")]
         fn walk_macos(dir: &Path, usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>, buf: &mut [u8]) -> Result<(), WorktreeErr> {
 
-            use std::{io, os::fd::AsRawFd};
 
             trait ReadableFromBuffer {
                 fn read(pos: usize, buf: &[u8]) -> Self;
@@ -81,23 +87,24 @@ impl Worktree {
             loop {
                 let options = libc::FSOPT_ATTR_CMN_EXTENDED as u64;
                 let mut n = unsafe {
+                    use std::os::fd::AsRawFd;
+
                     libc::getattrlistbulk(
                         dir_file.as_raw_fd(),
                         &mut attrlist as *mut _ as *mut libc::c_void,
                         buf.as_mut_ptr() as *mut libc::c_void,
                         buf.len(),
                         options
-                        )
+                    )
                 };
 
                 if n == -1 {
-                    return Err(WorktreeErr::StorageMeasurementError { path: dir.to_path_buf(), source: io::Error::last_os_error() });
+                    return Err(WorktreeErr::StorageMeasurementError { path: dir.to_path_buf(), source: std::io::Error::last_os_error() });
                 }
 
                 if n == 0 { break }
 
                 let mut position: usize = 0;
-                // println!("n = {n}");
                 while n > 0 {
                     let pos = position;
 
@@ -156,38 +163,8 @@ impl Worktree {
             Ok(())
         }
 
-        #[cfg(not(target_os = "macos"))]
-        fn walk(dir: &Path, usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>) -> Result<(), WorktreeErr> {
-
-            use std::os::unix::fs::MetadataExt;
-
-            for entry in std::fs::read_dir(dir).map_err(|e| WorktreeErr::StorageMeasurementError {path: dir.to_path_buf(), source: e})? {
-                let entry = entry.map_err(|e| WorktreeErr::StorageMeasurementError {path: dir.to_path_buf(), source: e})?;
-                let meta = entry.metadata().map_err(|e| WorktreeErr::StorageMeasurementError {path: entry.path(), source: e})?;
-
-                if meta.is_dir() {
-                    walk(&entry.path(), usage, skip)?;
-                } else if meta.is_file() || meta.is_symlink() {
-                    if meta.nlink() > 1 {
-                        let id = (meta.dev(), meta.ino());
-                        if !skip.insert(id) { continue }
-                    }
-
-                    usage.allocated += meta.blocks() * 512;
-                } 
-            }
-            Ok(())
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut buf = vec![0u8; 64 * 1024]; // 64 KiB buffer per thread
-            walk_macos(&self.path, &mut wt_storage, &mut skip, &mut buf)?;
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            walk(&self.path, &mut wt_storage, &mut skip)?;
-        }
+        let mut buf = vec![0u8; 64 * 1024];
+        walk_macos(&self.path, &mut wt_storage, &mut skip, &mut buf)?;
         Ok(wt_storage)
     }
 
@@ -263,5 +240,103 @@ pub enum WorktreeErr {
         #[source]
         source: std::io::Error,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorktreeStorageCacheEntry {
+    pub cached_at: SystemTime,
+    pub since_event_id: u64,
+    pub storage: WorktreeStorage,
+    pub db_uuid: uuid_t
+}
+
+pub fn load_cache() -> HashMap<PathBuf, WorktreeStorageCacheEntry> {
+    use std::fs::File;
+
+    let Some(home) = std::env::home_dir() else { return HashMap::new(); };
+    let path = home.join("Library/Caches/workfree/WorktreeStorageCacheEntries.json");
+    File::open(&path).ok().and_then(|f| {
+        serde_json::from_reader(f).ok()
+    }).unwrap_or_default()
+}
+
+pub fn is_valid(path: &Path, cache: &WorktreeStorageCacheEntry) -> bool {
+    let Some(elapsed) = cache.cached_at.elapsed().ok() else { return false; };
+    let Some(uuid) = volume_uuid(path) else {return false;};
+    elapsed < Duration::from_hours(24) && uuid == cache.db_uuid && !has_events_since(path, cache.since_event_id)
+}
+
+unsafe extern "C-unwind" fn on_events(
+    _stream: ConstFSEventStreamRef,
+    info: *mut c_void,
+    num_events: usize,
+    _paths: NonNull<c_void>,
+    flags: NonNull<FSEventStreamEventFlags>,
+    _ids: NonNull<FSEventStreamEventId>,
+) {
+    let tx = unsafe { &*(info as *const
+        Sender<bool>) };
+    let flags = unsafe {
+        std::slice::from_raw_parts(flags.as_ptr(),
+            num_events) };
+    for flag in flags {
+        let _ = tx.send(flag & kFSEventStreamEventFlagHistoryDone == 0); // checking if any file
+        // system events are in the path
+    }
+}
+
+fn has_events_since(path: &Path, since: u64) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let info = &tx as *const Sender<bool> as *mut libc::c_void;
+    let Some(path_str) = path.to_str() else {return true};
+    let path_cfstring = CFString::from_str(path_str);
+    let paths_to_watch = CFArray::from_objects(&[&*path_cfstring]);
+    let mut context = FSEventStreamContext {
+        version: 0,
+        info,
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    let stream = unsafe {
+        FSEventStreamCreate(None, Some(on_events), &mut context, paths_to_watch.as_opaque(), since, 0.0, kFSEventStreamCreateFlagNone)
+    };
+    if stream.is_null() { return true; }
+    let queue = DispatchQueue::new("workfree.fsevents", None);
+    let is_started = unsafe {
+        FSEventStreamSetDispatchQueue(stream, Some(&queue));
+        FSEventStreamStart(stream)
+    };
+    let has_events = if is_started { rx.recv().unwrap_or(true) } else { true };
+    unsafe {
+        FSEventStreamStop(stream);
+        FSEventStreamInvalidate(stream);
+        FSEventStreamRelease(stream);
+    }
+    has_events
+}
+
+pub fn volume_uuid(path: &Path) -> Option<uuid_t> {
+    use objc2_core_services::FSEventsCopyUUIDForDevice;
+
+    let dev: libc::dev_t = metadata(path).ok()?.dev().try_into().ok()?;
+    let uuid = unsafe { FSEventsCopyUUIDForDevice(dev) }?;
+    let b = uuid.uuid_bytes();
+    Some([
+        b.byte0, b.byte1, b.byte2, b.byte3, b.byte4, b.byte5, b.byte6, b.byte7,
+        b.byte8, b.byte9, b.byte10, b.byte11, b.byte12, b.byte13, b.byte14, b.byte15,
+    ])
+}
+
+pub fn save(cache: &HashMap<PathBuf, WorktreeStorageCacheEntry>) {
+    use std::fs::File;
+
+    let Some(home) = std::env::home_dir() else { return };
+    let folder_path = home.join("Library/Caches/workfree/");
+    let path = folder_path.join("WorktreeStorageCacheEntries.json");
+    _= create_dir_all(folder_path);
+    _= File::create(&path).ok().and_then(|f| {
+        serde_json::ser::to_writer(f, cache).ok()
+    })
 }
 

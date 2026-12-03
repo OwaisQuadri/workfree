@@ -1,18 +1,11 @@
 mod commands;
 
 use commands::*;
-use std::{error::Error, path::Path, time::Instant};
+use objc2_core_services::FSEventsGetCurrentEventId;
+use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ Worktree, WorktreeErr, WorktreeStorage };
+use workfree_rust::{ Worktree, WorktreeErr, WorktreeStorage, WorktreeStorageCacheEntry, is_valid, load_cache, save, volume_uuid };
 
-#[cfg(target_os = "linux")]
-fn peak_rss_kb() -> u64 {
-    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
-    u.ru_maxrss as u64  // KB
-}
-
-#[cfg(target_os = "macos")]
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
@@ -38,12 +31,34 @@ fn main() {
         Command::List { path } => {
             match Worktree::list(path.as_deref().map(Path::new)) {
                 Ok(wts) => {
-                    let wts_storage_used: Vec<Result<WorktreeStorage, WorktreeErr>> = std::thread::scope(|s| {
-                        let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || w.storage_used())).collect();
+                    let cached_storage: HashMap<PathBuf, WorktreeStorageCacheEntry> = load_cache();
+                    let wts_storage_used: Vec<(Result<WorktreeStorage, WorktreeErr>, Option<WorktreeStorageCacheEntry>)> = std::thread::scope(|s| {
+                        let cache = &cached_storage;
+                        let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || {
+                            let p = &w.path;
+                            if let Some(cached) = cache.get(p) && is_valid(p, cached) {
+                                (Ok(cached.storage), None)
+                            } else {
+                                let event_id = unsafe {
+                                    FSEventsGetCurrentEventId()
+                                };
+                                let storage_result = w.storage_used();
+                                let entry =  match (&storage_result, volume_uuid(p)) {
+                                    (Ok(storage), Some(uuid)) => Some(WorktreeStorageCacheEntry{
+                                        since_event_id: event_id,
+                                        cached_at: SystemTime::now(),
+                                        storage: *storage,
+                                        db_uuid: uuid
+                                    }),
+                                    _ => None
+                                };
+                                (storage_result, entry)
+                            }
+                        })).collect();
                         handles.into_iter().map(|h| h.join().unwrap()).collect()
                     });
 
-                    for (i, wt) in wts.into_iter().enumerate() {
+                    for (i, wt) in wts.iter().enumerate() {
                         if !wt.path.exists() { continue }
                         let is_main: bool = wt.is_main();
                         let main_tag = if is_main { "(MAIN)" } else { "" };
@@ -52,19 +67,19 @@ fn main() {
                         let Some(wt_storage_used) = wts_storage_used.get(i) else { continue };
 
                         let allocated_storage = match wt_storage_used {
-                            Ok(storage) => {
+                            (Ok(storage), _) => {
                                 let saved_storage = storage.allocated - storage.private;
                                 let percent_saved: f64 = saved_storage as f64 / storage.allocated as f64;
                                 let saved_txt = if is_main { "".to_owned() } else { format!(", saved {} bytes ({})", saved_storage, percent_saved)};
                                 format!("allocated {} bytes, private {} bytes{}", storage.allocated, storage.private, saved_txt)
                             },
-                            Err(e) => {
+                            (Err(e), _) => {
                                 if let Some(source) = e.source() {
                                     format!("size unknown: {}", source)
                                 } else {
                                     "size unknown".to_string()
                                 }
-                            }
+                            },
                         };
                         println!(
                             "branch {} at `{}` {} - {}",
@@ -74,6 +89,13 @@ fn main() {
                             allocated_storage
                         );
                     }
+                    let mut cache = cached_storage;
+                    for (wt, (_, entry)) in wts.iter().zip(wts_storage_used) {
+                        if let Some(entry) = entry {
+                            cache.insert(wt.path.clone(), entry);
+                        }
+                    }
+                    save(&cache);
                 },
                 Err(e) => eprintln!("{e}")
             }

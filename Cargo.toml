@@ -6,11 +6,13 @@ edition = "2024"
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2.191"
-thiserror = "2.0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21" 
+dispatch2 = "0.3.1"
+objc2-core-foundation = { version = "0.3.2", features = ["CFArray", "CFString"] }
+objc2-core-services = { version = "0.3.2", features = ["std", "FSEvents", "libc", "dispatch2"], default-features = false }
 
 [[bin]]
 name = "wf"
 path = "src/main.rs"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-services = { version = "0.3.2", features = ["std", "FSEvents"], default-features = false }
