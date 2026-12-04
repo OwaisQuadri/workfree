@@ -12,6 +12,37 @@ fn peak_rss_kb() -> u64 {
     u.ru_maxrss as u64 / 1024 // B -> KB
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "kB", "MB", "GB", "TB", "PB", "EB"];
+    let digits = bytes.checked_ilog10().unwrap_or(0) + 1;
+    if digits <= 3 { return format!("{bytes} B") }
+    let mut dropped = digits - 3;
+    let divisor = 10u64.pow(dropped);
+    let mut figures = bytes / divisor + u64::from(bytes % divisor >= divisor / 2);
+    if figures == 1000 {
+        figures = 100;
+        dropped += 1;
+    }
+    let exponent = dropped + 2;
+    let figures = figures.to_string();
+    let (whole, fraction) = figures.split_at((exponent % 3 + 1) as usize);
+    let separator = if fraction.is_empty() { "" } else { "." };
+    format!("{whole}{separator}{fraction} {}", UNITS[(exponent / 3) as usize])
+}
+
+fn format_path(path: &Path) -> String {
+    if
+        let Some(home_dir) = std::env::home_dir() &&
+        path.starts_with(&home_dir) 
+    {
+        let tilde_home_path = path.trim_prefix(home_dir);
+        let joined_path = Path::new("~/").join(tilde_home_path);
+        format!("{}", joined_path.display())
+    } else {
+        format!("{}", path.display())
+    }
+}
+
 fn main() {
     // scratch
     //
@@ -58,36 +89,43 @@ fn main() {
                         handles.into_iter().map(|h| h.join().unwrap()).collect()
                     });
 
-                    for (i, wt) in wts.iter().enumerate() {
+                    let mut row_items: Vec<[String; 5]> = Vec::new();
+                    let mut errors: Vec<String> = Vec::new();
+                    let (mut total_allocated, mut total_saved) = (0u64, 0u64);
+                    for (wt, (storage, _)) in wts.iter().zip(&wts_storage_used) {
                         if !wt.path.exists() { continue }
-                        let is_main: bool = wt.is_main();
-                        let main_tag = if is_main { "(MAIN)" } else { "" };
-                        let branch_display = wt.branch.as_deref().unwrap_or("(DETACHED)");
-
-                        let Some(wt_storage_used) = wts_storage_used.get(i) else { continue };
-
-                        let allocated_storage = match wt_storage_used {
-                            (Ok(storage), _) => {
-                                let saved_storage = storage.allocated - storage.private;
-                                let percent_saved: f64 = saved_storage as f64 / storage.allocated as f64;
-                                let saved_txt = if is_main { "".to_owned() } else { format!(", saved {} bytes ({})", saved_storage, percent_saved)};
-                                format!("allocated {} bytes, private {} bytes{}", storage.allocated, storage.private, saved_txt)
+                        let marker = if wt.is_main() { "*" } else { " " };
+                        let branch = format!("{marker} {}", wt.branch.as_deref().unwrap_or("(detached)"));
+                        let path = format_path(&wt.path);
+                        let row = match storage {
+                            Ok(storage) => {
+                                total_allocated += storage.allocated;
+                                let saved = if wt.is_main() { "—".to_owned() } else {
+                                    let saved = storage.storage_saved();
+                                    total_saved += saved;
+                                    let percent = (saved as u128 * 100 + storage.allocated as u128 / 2) / (storage.allocated as u128).max(1);
+                                    format!("{} ({percent}%)", format_bytes(saved))
+                                };
+                                [branch, path, format_bytes(storage.allocated), format_bytes(storage.private), saved]
                             },
-                            (Err(e), _) => {
-                                if let Some(source) = e.source() {
-                                    format!("size unknown: {}", source)
-                                } else {
-                                    "size unknown".to_string()
-                                }
+                            Err(e) => {
+                                errors.push(match e.source() { Some(source) => format!("{e}: {source}"), None => e.to_string() });
+                                [branch, path, "?".to_owned(), "?".to_owned(), "?".to_owned()]
                             },
                         };
-                        println!(
-                            "branch {} at `{}` {} - {}",
-                            branch_display,
-                            wt.path.display(),
-                            main_tag,
-                            allocated_storage
-                        );
+                        row_items.push(row);
+                    }
+
+                    let header = ["  BRANCH", "PATH", "ALLOCATED", "PRIVATE", "SAVED"].map(String::from);
+                    let width = |column: usize| row_items.iter().chain([&header]).map(|row| row[column].chars().count()).max().unwrap_or(0);
+                    let (w0, w1, w2, w3, w4) = (width(0), width(1), width(2), width(3), width(4));
+                    let noun = if row_items.len() == 1 { "worktree" } else { "worktrees" };
+                    println!("{} {noun} · {} allocated · {} saved by copy-on-write\n", row_items.len(), format_bytes(total_allocated), format_bytes(total_saved));
+                    for row in std::iter::once(&header).chain(&row_items) {
+                        println!("{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}", row[0], row[1], row[2], row[3], row[4]);
+                    }
+                    for error in &errors {
+                        eprintln!("wf: {error}");
                     }
                     let mut cache = cached_storage;
                     for (wt, (_, entry)) in wts.iter().zip(wts_storage_used) {
@@ -150,8 +188,10 @@ fn main() {
     // ram measurement
     let ram_in_mb = (peak_rss_kb() as f32) / 1_000.0;
 
-    // debug output
-    println!("\n--------------------------------------");
-    println!("this command took {} seconds", elapsed_seconds);
-    println!("this command used {} MB of memory", ram_in_mb);
+    if cli.debug {
+        // debug output
+        println!("\n--------------------------------------");
+        println!("this command took {} seconds", elapsed_seconds);
+        println!("this command used {} MB of memory", ram_in_mb);
+    }
 }

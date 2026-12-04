@@ -25,7 +25,7 @@ impl WorktreeStorage {
     fn new(allocated: u64, private: u64) -> Self {
         Self { allocated, private }
     }
-    pub fn storage_saved(&self) -> u64 { self.allocated - self.private }
+    pub fn storage_saved(&self) -> u64 { self.allocated.saturating_sub(self.private) }
 }
 
 impl Worktree {

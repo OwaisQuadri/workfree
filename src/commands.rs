@@ -6,7 +6,10 @@ use clap::{Parser, Subcommand};
 #[command(about = "Automatic worktree storage optimizations.", long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Command
+    pub command: Command,
+    /// print debug information like runtime and peak memory usage
+    #[arg(short, long, global = true)]
+    pub debug: bool
 }
 
 #[derive(Subcommand)]
