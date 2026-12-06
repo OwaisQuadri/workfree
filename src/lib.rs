@@ -311,8 +311,9 @@ fn has_events_since(path: &Path, since: u64) -> bool {
     unsafe {
         FSEventStreamStop(stream);
         FSEventStreamInvalidate(stream);
-        FSEventStreamRelease(stream);
     }
+    queue.exec_sync(|| {});
+    unsafe { FSEventStreamRelease(stream); }
     has_events
 }
 
