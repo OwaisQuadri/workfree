@@ -179,6 +179,11 @@ impl Worktree {
     pub fn create(dir: &Path, name: Option<&str>) -> Result<Worktree, WorktreeErr> {
         let wts = Worktree::list(Some(dir))?;
         let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
+        if let Some(name) = name
+            && let Some(wt) = wts.iter().find(|wt| wt.branch.as_deref() == Some(name))
+        {
+            return Err(WorktreeErr::BranchCheckedOut(name.to_owned(), wt.path.clone()));
+        }
         let source = Worktree::containing(&wts, dir).unwrap_or(main);
         let (branch, target) = main.new_location(name)?;
         source.add(&branch, &target)
@@ -272,6 +277,9 @@ pub enum WorktreeErr {
 
     #[error("{} already exists", .0.display())]
     TargetExists(PathBuf),
+
+    #[error("{0} is already checked out at {path}", path = .1.display())]
+    BranchCheckedOut(String, PathBuf),
 
     #[error("git: {0}")]
     GitFailed(String),
