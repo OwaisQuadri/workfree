@@ -92,10 +92,16 @@ fn main() {
                     let mut row_items: Vec<[String; 5]> = Vec::new();
                     let mut errors: Vec<String> = Vec::new();
                     let (mut total_allocated, mut total_saved) = (0u64, 0u64);
+                    let cwd = std::env::current_dir().ok();
+                    let current = cwd.as_deref().and_then(|dir| Worktree::containing(&wts, dir));
                     for (wt, (storage, _)) in wts.iter().zip(&wts_storage_used) {
                         if !wt.path.exists() { continue }
-                        let marker = if wt.is_main() { "*" } else { " " };
-                        let branch = format!("{marker} {}", wt.branch.as_deref().unwrap_or("(detached)"));
+                        let is_current = current.is_some_and(|c| c.path == wt.path);
+                        let mut branch = String::new();
+                        branch.push(if wt.is_main() { '*' } else { ' ' });
+                        branch.push(if is_current { 'C' } else { ' ' });
+                        branch.push(' ');
+                        branch.push_str(wt.branch.as_deref().unwrap_or("(detached)"));
                         let path = format_path(&wt.path);
                         let row = match storage {
                             Ok(storage) => {
@@ -116,7 +122,7 @@ fn main() {
                         row_items.push(row);
                     }
 
-                    let header = ["  BRANCH", "PATH", "ALLOCATED", "PRIVATE", "SAVED"].map(String::from);
+                    let header = ["   BRANCH", "PATH", "ALLOCATED", "PRIVATE", "SAVED"].map(String::from);
                     let width = |column: usize| row_items.iter().chain([&header]).map(|row| row[column].chars().count()).max().unwrap_or(0);
                     let (w0, w1, w2, w3, w4) = (width(0), width(1), width(2), width(3), width(4));
                     let noun = if row_items.len() == 1 { "worktree" } else { "worktrees" };

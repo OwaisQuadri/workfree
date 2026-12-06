@@ -170,6 +170,12 @@ impl Worktree {
 
     pub fn is_main(&self) -> bool { self.is_main }
 
+    pub fn containing<'a>(wts: &'a [Worktree], dir: &Path) -> Option<&'a Worktree> {
+        wts.iter()
+            .filter(|wt| dir.starts_with(&wt.path))
+            .max_by_key(|wt| wt.path.as_os_str().len())
+    }
+
     pub fn list(path: Option<&Path>) -> Result<Vec<Worktree>, WorktreeErr> {
         let mut cmd = Command::new("git");
         cmd.args(["worktree", "list", "--porcelain"]);
