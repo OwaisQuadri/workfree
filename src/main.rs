@@ -1,6 +1,7 @@
 mod commands;
 
 use commands::*;
+use std::process::ExitCode;
 use objc2_core_services::FSEventsGetCurrentEventId;
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
 use clap::Parser;
@@ -43,7 +44,8 @@ fn format_path(path: &Path) -> String {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
+    let mut code = ExitCode::SUCCESS;
     // scratch
     //
 
@@ -141,7 +143,10 @@ fn main() {
                     }
                     save(&cache);
                 },
-                Err(e) => eprintln!("{e}")
+                Err(e) => {
+                    eprintln!("wf: {e}");
+                    code = ExitCode::FAILURE;
+                }
             }
         }
 
@@ -151,7 +156,10 @@ fn main() {
                 .and_then(|cwd| Worktree::create(&cwd, name.as_deref()));
             match created {
                 Ok(wt) => println!("{}", format_path(&wt.path)),
-                Err(e) => eprintln!("wf: {e}")
+                Err(e) => {
+                    eprintln!("wf: {e}");
+                    code = ExitCode::FAILURE;
+                }
             }
         }
 
@@ -206,4 +214,6 @@ fn main() {
         println!("this command took {} seconds", elapsed_seconds);
         println!("this command used {} MB of memory", ram_in_mb);
     }
+
+    code
 }
