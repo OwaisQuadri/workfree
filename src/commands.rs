@@ -25,9 +25,11 @@ pub enum Command {
     },
     /// Create a new copy-on-write worktree
     New {
-        /// Open the new worktree
-        #[arg(short, long)]
-        open: Option<bool>
+        /// Branch name for the new worktree (default: generated short hex ID)
+        name: Option<String>,
+        /// Open the new Worktree
+        #[arg(short = 'o', long = "open")]
+        is_opening: bool
     },
     /// Create an automated checkpoint in git, remove the worktree, and return to the main checkout
     Close {

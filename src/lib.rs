@@ -176,6 +176,14 @@ impl Worktree {
             .max_by_key(|wt| wt.path.as_os_str().len())
     }
 
+    pub fn create(dir: &Path, name: Option<&str>) -> Result<Worktree, WorktreeErr> {
+        let wts = Worktree::list(Some(dir))?;
+        let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
+        let source = Worktree::containing(&wts, dir).unwrap_or(main);
+        let (branch, target) = main.new_location(name)?;
+        source.add(&branch, &target)
+    }
+
     pub fn list(path: Option<&Path>) -> Result<Vec<Worktree>, WorktreeErr> {
         let mut cmd = Command::new("git");
         cmd.args(["worktree", "list", "--porcelain"]);
@@ -220,10 +228,53 @@ impl Worktree {
             Err(WorktreeErr::NotGitRepo)
         }
     }
+
+    pub fn new_location(&self, name: Option<&str>) -> Result<(String, PathBuf), WorktreeErr> {
+        let (branch, folder) = match name {
+            Some(name) => (name.to_owned(), name.replace('/', "-")),
+            None => {
+                let id = format!("{:06x}", unsafe { libc::arc4random() } & 0xff_ffff);
+                (format!("wf/{id}"), id)
+            }
+        };
+        let repo = self.path.file_name().ok_or(WorktreeErr::InvalidPath)?.to_string_lossy();
+        let parent = self.path.parent().ok_or(WorktreeErr::InvalidPath)?;
+        let target = parent.join(format!("{repo}.worktrees")).join(folder);
+        if target.exists() { return Err(WorktreeErr::TargetExists(target)) }
+        Ok((branch, target))
+    }
+
+    pub fn add(&self, branch: &str, target: &Path) -> Result<Worktree, WorktreeErr> {
+        let is_existing_branch = Command::new("git")
+            .current_dir(&self.path)
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{branch}"))
+            .status()
+            .map_err(|_| WorktreeErr::GitError)?
+            .success();
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.path).args(["worktree", "add", "--no-checkout"]);
+        if is_existing_branch {
+            cmd.arg(target).arg(branch);
+        } else {
+            cmd.arg("-b").arg(branch).arg(target);
+        }
+        let out = cmd.output().map_err(|_| WorktreeErr::GitError)?;
+        if !out.status.success() {
+            return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+        }
+        Ok(Worktree::new(target.to_path_buf(), Some(branch.to_owned()), false))
+    }
 }
 
 #[derive(Error, Debug)]
 pub enum WorktreeErr {
+
+    #[error("{} already exists", .0.display())]
+    TargetExists(PathBuf),
+
+    #[error("git: {0}")]
+    GitFailed(String),
 
     #[error("git is not installed on this system.")]
     GitDoesNotExist,

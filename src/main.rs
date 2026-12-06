@@ -145,8 +145,14 @@ fn main() {
             }
         }
 
-        Command::New { open: _ } => {
-
+        Command::New { name, is_opening: _ } => {
+            let created = std::env::current_dir()
+                .map_err(|_| WorktreeErr::InvalidPath)
+                .and_then(|cwd| Worktree::create(&cwd, name.as_deref()));
+            match created {
+                Ok(wt) => println!("{}", format_path(&wt.path)),
+                Err(e) => eprintln!("wf: {e}")
+            }
         }
 
         Command::Close { force: _ } => {
