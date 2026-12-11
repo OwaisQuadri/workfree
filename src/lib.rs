@@ -350,8 +350,7 @@ impl Worktree {
             if is_behind_symlink { continue }
             let dir = self.path.join(relative);
             if found.contains(&dir) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { continue }
-            let mut contents = std::fs::read_dir(&dir).map_err(|e| WorktreeErr::Unreadable { path: dir.clone(), source: e })?;
-            if contents.next().is_some() { found.push(dir) }
+            if !holds_only_ds_store(&dir)? { found.push(dir) }
         }
         let modules = self.path.join(git_path(&self.path, "modules")?);
         if std::fs::symlink_metadata(&modules).is_ok() { found.push(modules) }
@@ -669,6 +668,18 @@ fn find_git_entries(dir: &Path, device: u64, is_root: bool, found: &mut Vec<Path
         find_git_entries(&path, device, false, found)?;
     }
     Ok(())
+}
+
+fn holds_only_ds_store(dir: &Path) -> Result<bool, WorktreeErr> {
+    let unreadable = |e: std::io::Error| WorktreeErr::Unreadable { path: dir.to_path_buf(), source: e };
+    for entry in std::fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let file_type = entry.file_type().map_err(unreadable)?;
+        let is_ds_store = file_type.is_file() && entry.file_name().as_bytes() == b".DS_Store";
+        if is_ds_store { continue }
+        if !file_type.is_dir() || !holds_only_ds_store(&entry.path())? { return Ok(false) }
+    }
+    Ok(true)
 }
 
 fn make_dirs_owner_writable(dir: &Path) {
@@ -1092,6 +1103,39 @@ mod tests {
         let (sub, repo, wt) = uninitialized_submodule_worktree("close-uninitialized-submodule-empty")?;
         close(&repo, &wt, false)?;
         assert!(!wt.exists());
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_ignores_ds_store_in_uninitialized_submodule_folder() -> TestResult {
+        let (sub, repo, wt) = uninitialized_submodule_worktree("close-uninitialized-submodule-ds-store")?;
+        std::fs::write(wt.join("sm/.DS_Store"), "finder")?;
+        close(&repo, &wt, false)?;
+        assert!(!wt.exists());
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_ignores_empty_folders_in_uninitialized_submodule_folder() -> TestResult {
+        let (sub, repo, wt) = uninitialized_submodule_worktree("close-uninitialized-submodule-empty-folders")?;
+        create_dir_all(wt.join("sm/a/b"))?;
+        create_dir_all(wt.join("sm/c"))?;
+        std::fs::write(wt.join("sm/a/.DS_Store"), "finder")?;
+        close(&repo, &wt, false)?;
+        assert!(!wt.exists());
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_file_beside_ds_store_in_uninitialized_submodule_folder() -> TestResult {
+        let (sub, repo, wt) = uninitialized_submodule_worktree("close-uninitialized-submodule-ds-store-file")?;
+        std::fs::write(wt.join("sm/.DS_Store"), "finder")?;
+        std::fs::write(wt.join("sm/notes.txt"), "important")?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NestedRepository { nested, .. }) if nested == wt.join("sm")));
+        assert_eq!(std::fs::read(wt.join("sm/notes.txt"))?, b"important");
         remove_temp(&sub)?;
         Ok(remove_temp(&repo)?)
     }
