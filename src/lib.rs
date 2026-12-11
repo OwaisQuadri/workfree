@@ -342,7 +342,13 @@ impl Worktree {
             Vec::new()
         };
         for (_, gitlink) in index_entries(&entries).filter(|(meta, _)| meta.starts_with(b"160000 ")) {
-            let dir = self.path.join(OsStr::from_bytes(gitlink));
+            let relative = Path::new(OsStr::from_bytes(gitlink));
+            let is_behind_symlink = relative.ancestors()
+                .skip(1)
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .any(|folder| std::fs::symlink_metadata(self.path.join(folder)).is_ok_and(|m| m.is_symlink()));
+            if is_behind_symlink { continue }
+            let dir = self.path.join(relative);
             if found.contains(&dir) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { continue }
             let mut contents = std::fs::read_dir(&dir).map_err(|e| WorktreeErr::Unreadable { path: dir.clone(), source: e })?;
             if contents.next().is_some() { found.push(dir) }
@@ -1074,6 +1080,33 @@ mod tests {
         let (sub, repo, wt) = uninitialized_submodule_worktree("close-uninitialized-submodule-empty")?;
         close(&repo, &wt, false)?;
         assert!(!wt.exists());
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_ignores_gitlink_behind_symlinked_folder() -> TestResult {
+        let sub = temp_repo("close-symlinked-gitlink-sub")?;
+        std::fs::write(sub.join("s"), "s")?;
+        git(&sub, &["add", "s"])?;
+        commit(&sub)?;
+        let repo = temp_repo("close-symlinked-gitlink")?;
+        git(&repo, &["config", "user.name", "a"])?;
+        git(&repo, &["config", "user.email", "a@b"])?;
+        std::fs::write(repo.join("a"), "a")?;
+        git(&repo, &["add", "a"])?;
+        git(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.to_string_lossy(), "d/sm"])?;
+        commit(&repo)?;
+        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        let outside = repo.with_file_name("outside");
+        create_dir_all(outside.join("sm"))?;
+        std::fs::write(outside.join("sm/file"), "outside")?;
+        std::fs::remove_dir_all(wt.path.join("d"))?;
+        std::os::unix::fs::symlink(&outside, wt.path.join("d"))?;
+        std::fs::write(wt.path.join("a"), "edited")?;
+        assert!(close(&repo, &wt.path, false)?.is_some());
+        assert_eq!(git(&repo, &["show", "feat:a"])?, b"edited");
+        assert_eq!(std::fs::read(outside.join("sm/file"))?, b"outside");
         remove_temp(&sub)?;
         Ok(remove_temp(&repo)?)
     }
