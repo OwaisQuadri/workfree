@@ -182,19 +182,19 @@ fn main() -> ExitCode {
                         Some(id) => Worktree::find(&wts, id).ok_or_else(|| WorktreeErr::NoWorktreeMatch(id.clone()))?,
                         None => Worktree::containing(&wts, &cwd).ok_or(WorktreeErr::NotGitRepo)?,
                     };
-                    let name = match &target.branch {
-                        Some(branch) => branch.clone(),
-                        None => target.path.file_name().unwrap_or(target.path.as_os_str()).to_string_lossy().into_owned(),
-                    };
+                    let name = target.name();
                     let return_dir = Worktree::containing(&wts, &cwd).is_some_and(|wt| wt.path == target.path).then(|| main.path.clone());
-                    let checkpoint = target.close(&wts, *is_forced)?;
-                    Ok((name, checkpoint, return_dir))
+                    let closed = target.close(&wts, *is_forced)?;
+                    Ok((name, closed, return_dir))
                 });
             match closed {
-                Ok((name, checkpoint, return_dir)) => {
-                    match checkpoint {
-                        Some(sha) => eprintln!("wf: closed {name} (checkpoint {sha})"),
-                        None => eprintln!("wf: closed {name}"),
+                Ok((name, closed, return_dir)) => {
+                    let mut saved: Vec<String> = closed.checkpoint.iter().map(|sha| format!("checkpoint {sha}")).collect();
+                    saved.extend(closed.nested_checkpoints.iter().map(|nested| format!("{} checkpoint {} -> {}", nested.path.display(), nested.sha, nested.branch)));
+                    if saved.is_empty() {
+                        eprintln!("wf: closed {name}");
+                    } else {
+                        eprintln!("wf: closed {name} ({})", saved.join("; "));
                     }
                     if let Some(dir) = return_dir {
                         println!("{}", dir.display());
