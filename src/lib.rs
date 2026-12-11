@@ -294,6 +294,35 @@ impl Worktree {
         }
     }
 
+    pub fn close(&self, main: &Worktree, is_forced: bool) -> Result<Option<String>, WorktreeErr> {
+        if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
+        let checkpoint = if is_forced { None } else { self.checkpoint()? };
+        make_dirs_owner_writable(&self.path);
+        let out = Command::new("git")
+            .current_dir(&main.path)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .output()
+            .map_err(|_| WorktreeErr::GitError)?;
+        if !out.status.success() {
+            return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok() {
+            std::fs::remove_dir_all(&self.path).map_err(|e| WorktreeErr::RemoveFailed { path: self.path.clone(), source: e })?;
+        }
+        Ok(checkpoint)
+    }
+
+    fn checkpoint(&self) -> Result<Option<String>, WorktreeErr> {
+        if git(&self.path, &["status", "--porcelain"])?.is_empty() { return Ok(None) }
+        if self.branch.is_none() { return Err(WorktreeErr::DetachedWithChanges(self.path.clone())) }
+        git(&self.path, &["add", "-A"])?;
+        git(&self.path, &["commit", "--no-verify", "-q", "-m", "wf: checkpoint"])?;
+        let sha = git(&self.path, &["rev-parse", "--short", "HEAD"])?;
+        let sha = String::from_utf8(sha).map_err(|_| WorktreeErr::DecodeError)?;
+        Ok(Some(sha.trim_end().to_owned()))
+    }
+
     fn wf_ignore(&self) -> Result<Gitignore, WorktreeErr> {
         let wf_ignore_path = self.path.join(".wf-ignore");
         if !wf_ignore_path.exists() { return Ok(Gitignore::empty()) }
@@ -617,6 +646,19 @@ pub enum WorktreeErr {
     #[error("no worktree matches {0}")]
     NoWorktreeMatch(String),
 
+    #[error("cannot close the main checkout")]
+    CannotCloseMain,
+
+    #[error("{} has a detached HEAD and uncommitted changes; check out a branch to keep them, or use --force to discard them", .0.display())]
+    DetachedWithChanges(PathBuf),
+
+    #[error("could not remove {}: {source}", path.display())]
+    RemoveFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("could not copy {}: {source}", path.display())]
     CopyFailed {
         path: PathBuf,
@@ -938,6 +980,31 @@ mod tests {
         let (wt, _) = Worktree::create(&repo, Some("old"))?;
         assert_eq!(std::fs::read(wt.path.join("a.txt"))?, b"l1\r\nl2\r\n");
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_does_not_lose_edited_and_untracked_files() -> TestResult {
+        let repo = temp_repo("close")?;
+        git(&repo, &["config", "user.name", "a"])?;
+        git(&repo, &["config", "user.email", "a@b"])?;
+        std::fs::write(repo.join("a"), "a")?;
+        std::fs::write(repo.join(".gitignore"), "*.log\n")?;
+        git(&repo, &["add", "."])?;
+        commit(&repo)?;
+        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        std::fs::write(wt.path.join("a"), "edited")?;
+        std::fs::write(wt.path.join("new"), "untracked")?;
+        std::fs::write(wt.path.join("build.log"), "ignored")?;
+        let wts = Worktree::list(Some(&repo))?;
+        let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
+        let checkpoint = wt.close(main, false)?;
+        assert!(checkpoint.is_some());
+        assert!(!wt.path.exists());
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"wf: checkpoint\n");
+        assert_eq!(git(&repo, &["show", "feat:a"])?, b"edited");
+        assert_eq!(git(&repo, &["show", "feat:new"])?, b"untracked");
+        assert!(git(&repo, &["cat-file", "-e", "feat:build.log"]).is_err());
         Ok(remove_temp(&repo)?)
     }
 

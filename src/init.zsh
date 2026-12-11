@@ -1,7 +1,7 @@
 wf() {
   emulate -L zsh
   local is_changing_dir=0 arg out
-  if [[ $1 == open ]]; then
+  if [[ $1 == open || $1 == close ]]; then
     is_changing_dir=1
   elif [[ $1 == new ]]; then
     for arg in "${@:2}"; do

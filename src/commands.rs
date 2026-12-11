@@ -31,11 +31,12 @@ pub enum Command {
         #[arg(short = 'o', long = "open")]
         is_opening: bool
     },
-    /// Create an automated checkpoint in git, remove the worktree, and return to the main checkout
+    #[command(about = "Create an automated checkpoint in git, remove the worktree, and return to the main checkout")]
     Close {
-        /// no checkpoint in git
-        #[arg(short, long)]
-        force: Option<bool>
+        #[arg(help = "branch or folder name of the worktree to close (default: the worktree containing the current directory)")]
+        id: Option<String>,
+        #[arg(short = 'f', long = "force", help = "discard uncommitted changes instead of committing a checkpoint")]
+        is_forced: bool
     },
     /// cd into an existing worktree checkout
     Open {
@@ -52,7 +53,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ConfigSubcommand
     },
-    #[command(about = "Print the shell integration that lets `wf open` and `wf new --open` change directory")]
+    #[command(about = "Print the shell integration that lets `wf open`, `wf new --open`, and `wf close` change directory")]
     Init {
         #[arg(help = "shell to print the integration for")]
         shell: Shell

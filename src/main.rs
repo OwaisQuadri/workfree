@@ -172,8 +172,39 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Close { force: _ } => {
-
+        Command::Close { id, is_forced } => {
+            let closed = std::env::current_dir()
+                .map_err(|_| WorktreeErr::InvalidPath)
+                .and_then(|cwd| {
+                    let wts = Worktree::list(Some(&cwd))?;
+                    let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
+                    let target = match id {
+                        Some(id) => Worktree::find(&wts, id).ok_or_else(|| WorktreeErr::NoWorktreeMatch(id.clone()))?,
+                        None => Worktree::containing(&wts, &cwd).ok_or(WorktreeErr::NotGitRepo)?,
+                    };
+                    let name = match &target.branch {
+                        Some(branch) => branch.clone(),
+                        None => target.path.file_name().unwrap_or(target.path.as_os_str()).to_string_lossy().into_owned(),
+                    };
+                    let return_dir = cwd.starts_with(&target.path).then(|| main.path.clone());
+                    let checkpoint = target.close(main, *is_forced)?;
+                    Ok((name, checkpoint, return_dir))
+                });
+            match closed {
+                Ok((name, checkpoint, return_dir)) => {
+                    match checkpoint {
+                        Some(sha) => eprintln!("wf: closed {name} (checkpoint {sha})"),
+                        None => eprintln!("wf: closed {name}"),
+                    }
+                    if let Some(dir) = return_dir {
+                        println!("{}", dir.display());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("wf: {e}");
+                    code = ExitCode::FAILURE;
+                }
+            }
         }
 
         Command::Open { id } => {
