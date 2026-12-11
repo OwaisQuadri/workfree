@@ -1,11 +1,14 @@
-use std::{collections::{HashMap, HashSet}, fs::create_dir_all, path::{Path, PathBuf}, process::Command, sync::mpsc::Sender, time::Duration};
+use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr}, fs::create_dir_all, io::Write, os::unix::ffi::OsStrExt, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::Sender, time::Duration};
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use std::fs::FileType;
 
 use dispatch2::DispatchQueue;
 use libc::{c_void, uuid_t};
 use objc2_core_foundation::{CFArray, CFString};
 use objc2_core_services::{ConstFSEventStreamRef, FSEventStreamContext, FSEventStreamCreate, FSEventStreamEventFlags, FSEventStreamEventId, FSEventStreamInvalidate, FSEventStreamRelease, FSEventStreamSetDispatchQueue, FSEventStreamStart, FSEventStreamStop, kFSEventStreamCreateFlagNone, kFSEventStreamEventFlagHistoryDone};
 use serde::{Deserialize, Serialize};
-use std::{ptr::NonNull, fs::metadata, os::unix::fs::MetadataExt, time::SystemTime};
+use std::{ptr::NonNull, fs::metadata, os::unix::fs::{MetadataExt, PermissionsExt}, time::SystemTime};
 
 use thiserror::Error;
 use std::io::ErrorKind;
@@ -176,7 +179,7 @@ impl Worktree {
             .max_by_key(|wt| wt.path.as_os_str().len())
     }
 
-    pub fn create(dir: &Path, name: Option<&str>) -> Result<Worktree, WorktreeErr> {
+    pub fn create(dir: &Path, name: Option<&str>) -> Result<(Worktree, bool), WorktreeErr> {
         let wts = Worktree::list(Some(dir))?;
         let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
         if let Some(name) = name
@@ -186,7 +189,7 @@ impl Worktree {
         }
         let source = Worktree::containing(&wts, dir).unwrap_or(main);
         let (branch, target) = main.new_location(name)?;
-        source.add(&branch, &target)
+        source.add(&branch, &target, &wts)
     }
 
     pub fn list(path: Option<&Path>) -> Result<Vec<Worktree>, WorktreeErr> {
@@ -249,7 +252,7 @@ impl Worktree {
         Ok((branch, target))
     }
 
-    pub fn add(&self, branch: &str, target: &Path) -> Result<Worktree, WorktreeErr> {
+    pub fn add(&self, branch: &str, target: &Path, wts: &[Worktree]) -> Result<(Worktree, bool), WorktreeErr> {
         let is_existing_branch = Command::new("git")
             .current_dir(&self.path)
             .args(["show-ref", "--verify", "--quiet"])
@@ -268,8 +271,314 @@ impl Worktree {
         if !out.status.success() {
             return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
         }
-        Ok(Worktree::new(target.to_path_buf(), Some(branch.to_owned()), false))
+        let filled = if is_existing_branch { self.check_out_branch(target, wts) } else { self.replicate(target, wts) };
+        match filled {
+            Ok(is_cloned) => Ok((Worktree::new(target.to_path_buf(), Some(branch.to_owned()), false), is_cloned)),
+            Err(e) => {
+                make_dirs_owner_writable(target);
+                let _ = Command::new("git").current_dir(&self.path).args(["worktree", "remove", "--force"]).arg(target).output();
+                if std::fs::symlink_metadata(target).is_ok() {
+                    let _ = std::fs::remove_dir_all(target);
+                }
+                if !is_existing_branch {
+                    let _ = Command::new("git").current_dir(&self.path).args(["branch", "-D", branch]).output();
+                }
+                Err(e)
+            }
+        }
     }
+
+    fn wf_ignore(&self) -> Result<Gitignore, WorktreeErr> {
+        let wf_ignore_path = self.path.join(".wf-ignore");
+        if !wf_ignore_path.exists() { return Ok(Gitignore::empty()) }
+        let mut builder = GitignoreBuilder::new(&self.path);
+        if let Some(e) = builder.add(&wf_ignore_path) { return Err(WorktreeErr::WfIgnoreInvalid(e)) }
+        builder.build().map_err(WorktreeErr::WfIgnoreInvalid)
+    }
+
+    fn nested<'a>(&self, wts: &'a [Worktree]) -> Vec<&'a Path> {
+        wts.iter()
+            .map(|wt| wt.path.as_path())
+            .filter(|path| path.starts_with(&self.path) && *path != self.path)
+            .collect()
+    }
+
+    fn replicate(&self, target: &Path, wts: &[Worktree]) -> Result<bool, WorktreeErr> {
+        let wf_ignore = self.wf_ignore()?;
+        let ls_files = git(&self.path, &["ls-files", "-s", "-z"])?;
+        let submodules: Vec<&Path> = index_entries(&ls_files)
+            .filter(|(meta, _)| meta.starts_with(b"160000 "))
+            .map(|(_, path)| Path::new(OsStr::from_bytes(path)))
+            .collect();
+        let submodule_sources: Vec<PathBuf> = submodules.iter().map(|rel| self.path.join(rel)).collect();
+        let mut nested = self.nested(wts);
+        nested.extend(submodule_sources.iter().map(PathBuf::as_path));
+        let mut is_cloned = true;
+        replicate_dir(&self.path, target, &wf_ignore, &nested, true, &mut is_cloned)?;
+        for (rel, src) in submodules.iter().zip(&submodule_sources) {
+            if !src.is_dir() { continue }
+            let dst = target.join(rel);
+            create_dir_all(&dst).map_err(|e| WorktreeErr::CopyFailed { path: dst, source: e })?;
+        }
+        let source_index = self.path.join(git_path(&self.path, "index")?);
+        let target_index = target.join(git_path(target, "index")?);
+        std::fs::copy(&source_index, &target_index).map_err(|e| WorktreeErr::CopyFailed { path: source_index, source: e })?;
+        let shared_index = git(&self.path, &["rev-parse", "--shared-index-path"])?;
+        let shared_index = Path::new(OsStr::from_bytes(shared_index.trim_ascii_end()));
+        if let Some(name) = shared_index.file_name() {
+            let source_shared_index = self.path.join(shared_index);
+            std::fs::copy(&source_shared_index, target_index.with_file_name(name)).map_err(|e| WorktreeErr::CopyFailed { path: source_shared_index, source: e })?;
+        }
+        git(target, &["update-index", "-q", "--refresh"])?;
+        Ok(is_cloned)
+    }
+
+    fn check_out_branch(&self, target: &Path, wts: &[Worktree]) -> Result<bool, WorktreeErr> {
+        let wf_ignore = self.wf_ignore()?;
+        let nested = self.nested(wts);
+        git(target, &["read-tree", "HEAD"])?;
+        git(target, &["read-tree", "-m", "-u", "HEAD"])?;
+        let target_index = git(target, &["ls-files", "-s", "-v", "-z"])?;
+        let source_index = git(&self.path, &["ls-files", "-s", "-v", "-z"])?;
+        let source_edits = git(&self.path, &["diff", "--name-only", "-z"])?;
+        let source_entries: HashMap<&[u8], &[u8]> = index_entries(&source_index).map(|(meta, path)| (path, meta)).collect();
+        let edited: HashSet<&[u8]> = source_edits.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
+        let (clonable, mut from_git) = split_clonable(index_entries(&target_index), &source_entries, &edited);
+        let target_attributes = git_with_stdin(target, &[["check-attr", "--cached", "-z", "--stdin"].as_slice(), &CHECKOUT_ATTRIBUTES].concat(), &clonable, b'\0')?;
+        let target_fields: Vec<&[u8]> = target_attributes.split(|b| *b == 0).collect();
+        let mut target_records = target_fields.as_chunks::<{ 3 * CHECKOUT_ATTRIBUTES.len() }>().0.iter();
+        let is_autocrlf = git(target, &["config", "--type=bool", "--get", "core.autocrlf"]).is_ok_and(|out| out.trim_ascii_end() == b"true");
+        let is_core_eol_crlf = git(target, &["config", "--get", "core.eol"]).is_ok_and(|out| out.trim_ascii_end().eq_ignore_ascii_case(b"crlf"));
+        let is_crlf_config = is_autocrlf || is_core_eol_crlf;
+        let (hashable, unhashable): (Vec<&[u8]>, Vec<&[u8]>) = clonable.into_iter().partition(|path| {
+            let Some(record) = target_records.next() else { return false };
+            let attributes = record.as_chunks::<3>().0;
+            let is_eol_lf = attributes.iter().any(|[_, attribute, value]| *attribute == b"eol" && *value == b"lf");
+            let is_written_unchanged = attributes.iter().all(|[record_path, attribute, value]| {
+                record_path == path
+                    && match (*attribute, *value) {
+                        (b"filter" | b"ident" | b"working-tree-encoding" | b"crlf", b"unspecified" | b"unset") | (b"eol", b"unspecified" | b"lf") => true,
+                        (b"text", text) => text == b"unset" || is_eol_lf || !is_crlf_config,
+                        _ => false,
+                    }
+            });
+            let is_regular_file = source_entries.get(path).is_some_and(|meta| !meta.starts_with(b"H 120000 "));
+            let is_line_safe = !path.contains(&b'\n') && !path.ends_with(b"\r") && !path.starts_with(b"\"");
+            is_written_unchanged && is_regular_file && is_line_safe
+        });
+        from_git.extend(unhashable);
+        let source_hashes = git_with_stdin(&self.path, &["hash-object", "--no-filters", "--stdin-paths"], &hashable, b'\n')?;
+        let mut source_hashes = source_hashes.split(|b| *b == b'\n');
+        let (clonable, changed): (Vec<&[u8]>, Vec<&[u8]>) = hashable.into_iter().partition(|path| {
+            let source_hash = source_hashes.next();
+            let target_hash = source_entries.get(path).and_then(|meta| meta.split(|b| *b == b' ').nth(2));
+            source_hash.is_some() && source_hash == target_hash
+        });
+        from_git.extend(changed);
+        let mut is_cloned = true;
+
+        let mut made_dirs: HashSet<PathBuf> = HashSet::new();
+        for path in clonable {
+            let rel = Path::new(OsStr::from_bytes(path));
+            let dst = target.join(rel);
+            if let Some(parent) = dst.parent()
+                && !made_dirs.contains(parent)
+            {
+                create_dir_all(parent).map_err(|e| WorktreeErr::CopyFailed { path: parent.to_path_buf(), source: e })?;
+                made_dirs.insert(parent.to_path_buf());
+            }
+            match clone_file(&self.path.join(rel), &dst) {
+                Ok(()) => {}
+                Err(e) if is_clone_unsupported(&e) => {
+                    is_cloned = false;
+                    from_git.push(path);
+                }
+                Err(e) => return Err(WorktreeErr::CopyFailed { path: dst, source: e }),
+            }
+        }
+
+        if !from_git.is_empty() {
+            git_with_stdin(target, &["checkout-index", "-f", "-z", "--stdin"], &from_git, b'\0')?;
+        }
+        git(target, &["update-index", "-q", "--refresh"])?;
+
+        let untracked = git(&self.path, &["ls-files", "--others", "--directory", "-z"])?;
+        for path in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            let rel = Path::new(OsStr::from_bytes(path.strip_suffix(b"/").unwrap_or(path)));
+            let src = self.path.join(rel);
+            let file_type = std::fs::symlink_metadata(&src).map_err(|e| WorktreeErr::CopyFailed { path: src.clone(), source: e })?.file_type();
+            if wf_ignore.matched_path_or_any_parents(&src, file_type.is_dir()).is_ignore() || nested.iter().any(|wt| src.starts_with(wt)) { continue }
+            let is_parent_blocked = rel.ancestors()
+                .skip(1)
+                .filter(|ancestor| !ancestor.as_os_str().is_empty())
+                .any(|ancestor| std::fs::symlink_metadata(target.join(ancestor)).is_ok_and(|m| !m.is_dir()));
+            if is_parent_blocked { continue }
+            let dst = target.join(rel);
+            if let Some(parent) = dst.parent() {
+                create_dir_all(parent).map_err(|e| WorktreeErr::CopyFailed { path: parent.to_path_buf(), source: e })?;
+            }
+            replicate_entry(&src, &dst, file_type, &wf_ignore, &nested, &mut is_cloned)?;
+        }
+        Ok(is_cloned)
+    }
+}
+
+fn replicate_dir(src_dir: &Path, dst_dir: &Path, wf_ignore: &Gitignore, nested: &[&Path], is_root: bool, is_cloned: &mut bool) -> Result<(), WorktreeErr> {
+    let copy_failed = |path: &Path, e: std::io::Error| WorktreeErr::CopyFailed { path: path.to_path_buf(), source: e };
+    for entry in std::fs::read_dir(src_dir).map_err(|e| copy_failed(src_dir, e))? {
+        let entry = entry.map_err(|e| copy_failed(src_dir, e))?;
+        let src = entry.path();
+        if is_root && entry.file_name() == ".git" { continue }
+        let file_type = entry.file_type().map_err(|e| copy_failed(&src, e))?;
+        if wf_ignore.matched(&src, file_type.is_dir()).is_ignore() || nested.contains(&src.as_path()) { continue }
+        replicate_entry(&src, &dst_dir.join(entry.file_name()), file_type, wf_ignore, nested, is_cloned)?;
+    }
+    Ok(())
+}
+
+fn replicate_entry(src: &Path, dst: &Path, file_type: FileType, wf_ignore: &Gitignore, nested: &[&Path], is_cloned: &mut bool) -> Result<(), WorktreeErr> {
+    let copy_failed = |path: &Path, e: std::io::Error| WorktreeErr::CopyFailed { path: path.to_path_buf(), source: e };
+    if file_type.is_dir() {
+        let is_whole_clonable = wf_ignore.is_empty() && !nested.iter().any(|path| path.starts_with(src));
+        if is_whole_clonable {
+            match clone_file(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_clone_unsupported(&e) => *is_cloned = false,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(copy_failed(dst, e)),
+            }
+        }
+        let is_created = match std::fs::create_dir(dst) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && std::fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) => false,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(copy_failed(dst, e)),
+        };
+        replicate_dir(src, dst, wf_ignore, nested, false, is_cloned)?;
+        if is_created {
+            let permissions = std::fs::symlink_metadata(src).map_err(|e| copy_failed(src, e))?.permissions();
+            std::fs::set_permissions(dst, permissions).map_err(|e| copy_failed(dst, e))?;
+        }
+    } else if file_type.is_file() || file_type.is_symlink() {
+        match clone_file(src, dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) if is_clone_unsupported(&e) => {
+                *is_cloned = false;
+                if std::fs::symlink_metadata(dst).is_ok() { return Ok(()) }
+                let copied = if file_type.is_symlink() {
+                    std::fs::read_link(src).and_then(|link| std::os::unix::fs::symlink(link, dst))
+                } else {
+                    std::fs::copy(src, dst).map(|_| ())
+                };
+                copied.map_err(|e| copy_failed(dst, e))?;
+            }
+            Err(e) => return Err(copy_failed(dst, e)),
+        }
+    }
+    Ok(())
+}
+
+fn make_dirs_owner_writable(dir: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else { return };
+    if !metadata.is_dir() { return }
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(permissions.mode() | 0o700);
+    let _ = std::fs::set_permissions(dir, permissions);
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            make_dirs_owner_writable(&entry.path());
+        }
+    }
+}
+
+const CHECKOUT_ATTRIBUTES: [&str; 6] = ["filter", "ident", "working-tree-encoding", "crlf", "eol", "text"];
+
+const CLONE_NOFOLLOW: u32 = 0x0001;
+
+fn clone_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: src and dst are NUL-terminated C strings that live until clonefile returns.
+    unsafe {
+        if libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) == 0 { return Ok(()) }
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+fn is_clone_unsupported(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV))
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeErr> {
+    let out = Command::new("git").current_dir(dir).args(args).output().map_err(|_| WorktreeErr::GitError)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let message = if stderr.trim().is_empty() { stdout } else { stderr };
+        return Err(WorktreeErr::GitFailed(message.trim().to_owned()))
+    }
+    Ok(out.stdout)
+}
+
+fn git_with_stdin(dir: &Path, args: &[&str], paths: &[&[u8]], separator: u8) -> Result<Vec<u8>, WorktreeErr> {
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| WorktreeErr::GitError)?;
+    let stdin = child.stdin.take();
+    let (written, out) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            let Some(mut stdin) = stdin else { return Ok(()) };
+            for path in paths {
+                stdin.write_all(path)?;
+                stdin.write_all(&[separator])?;
+            }
+            Ok(())
+        });
+        let out = child.wait_with_output();
+        (writer.join(), out)
+    });
+    let out = out.map_err(|_| WorktreeErr::GitError)?;
+    if !out.status.success() {
+        return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+    }
+    written.map_err(|_| WorktreeErr::GitError)?.map_err(|_| WorktreeErr::GitError)?;
+    Ok(out.stdout)
+}
+
+fn git_path(dir: &Path, name: &str) -> Result<PathBuf, WorktreeErr> {
+    let out = git(dir, &["rev-parse", "--git-path", name])?;
+    let path = String::from_utf8(out).map_err(|_| WorktreeErr::DecodeError)?;
+    Ok(PathBuf::from(path.trim_end_matches('\n')))
+}
+
+fn index_entries(ls_files: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    ls_files.split(|b| *b == 0).filter_map(|entry| {
+        let tab = entry.iter().position(|b| *b == b'\t')?;
+        Some((&entry[..tab], &entry[tab + 1..]))
+    })
+}
+
+fn split_clonable<'a>(
+    target: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    source: &HashMap<&[u8], &[u8]>,
+    edited: &HashSet<&[u8]>,
+) -> (Vec<&'a [u8]>, Vec<&'a [u8]>) {
+    let mut clonable = Vec::new();
+    let mut from_git = Vec::new();
+    for (meta, path) in target {
+        if meta.starts_with(b"S ") { continue }
+        let is_submodule = meta.starts_with(b"H 160000 ");
+        let is_same_in_source = meta.starts_with(b"H ") && source.get(path) == Some(&meta) && !edited.contains(path);
+        if is_same_in_source && !is_submodule { clonable.push(path) } else { from_git.push(path) }
+    }
+    (clonable, from_git)
 }
 
 #[derive(Error, Debug)]
@@ -298,6 +607,16 @@ pub enum WorktreeErr {
 
     #[error("the path is not a valid directory")]
     InvalidPath,
+
+    #[error("could not copy {}: {source}", path.display())]
+    CopyFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid .wf-ignore: {0}")]
+    WfIgnoreInvalid(ignore::Error),
 
     #[error("could not measure {path}")]
     StorageMeasurementError {
@@ -404,5 +723,222 @@ pub fn save(cache: &HashMap<PathBuf, WorktreeStorageCacheEntry>) {
     _= File::create(&path).ok().and_then(|f| {
         serde_json::ser::to_writer(f, cache).ok()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_clonable_keeps_source_edits_and_other_commit_content_out_of_clones() {
+        let target = b"H 100644 aaa 0\tsame\0H 100644 bbb 0\tedited\0H 100755 ccc 0\tother commit\0H 160000 ddd 0\tsub\0".to_vec();
+        let source_index = b"H 100644 aaa 0\tsame\0H 100644 bbb 0\tedited\0H 100755 ccf 0\tother commit\0H 160000 ddd 0\tsub\0".to_vec();
+        let source: HashMap<&[u8], &[u8]> = index_entries(&source_index).map(|(meta, path)| (path, meta)).collect();
+        let edited: HashSet<&[u8]> = HashSet::from([b"edited".as_slice()]);
+        let (clonable, from_git) = split_clonable(index_entries(&target), &source, &edited);
+        assert_eq!(clonable, vec![b"same".as_slice()]);
+        assert_eq!(from_git, vec![b"edited".as_slice(), b"other commit".as_slice(), b"sub".as_slice()]);
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn temp_repo(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("wf-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        create_dir_all(root.join("repo"))?;
+        let repo = root.join("repo").canonicalize()?;
+        git(&repo, &["init", "-q"])?;
+        Ok(repo)
+    }
+
+    fn commit(repo: &Path) -> Result<Vec<u8>, WorktreeErr> {
+        git(repo, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "c"])
+    }
+
+    fn remove_temp(repo: &Path) -> std::io::Result<()> {
+        repo.parent().map_or(Ok(()), std::fs::remove_dir_all)
+    }
+
+    #[test]
+    fn create_new_branch_from_split_index_finds_shared_index() -> TestResult {
+        let repo = temp_repo("split-index")?;
+        std::fs::write(repo.join("a"), "a")?;
+        git(&repo, &["add", "a"])?;
+        commit(&repo)?;
+        git(&repo, &["update-index", "--split-index"])?;
+        std::fs::write(repo.join("b"), "b")?;
+        git(&repo, &["add", "b"])?;
+        let (wt, _) = Worktree::create(&repo, Some("f2"))?;
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, git(&repo, &["status", "--porcelain"])?);
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_new_branch_leaves_submodule_uninitialized() -> TestResult {
+        let sub = temp_repo("submodule-sub")?;
+        std::fs::write(sub.join("s"), "s")?;
+        git(&sub, &["add", "s"])?;
+        commit(&sub)?;
+        let repo = temp_repo("submodule")?;
+        std::fs::write(repo.join("a"), "a")?;
+        git(&repo, &["add", "a"])?;
+        commit(&repo)?;
+        git(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.to_string_lossy(), "sm"])?;
+        commit(&repo)?;
+        let (wt, _) = Worktree::create(&repo, Some("f3"))?;
+        assert_eq!(std::fs::read_dir(wt.path.join("sm"))?.count(), 0);
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_existing_branch_keeps_sparse_checkout() -> TestResult {
+        let repo = temp_repo("sparse")?;
+        create_dir_all(repo.join("x"))?;
+        create_dir_all(repo.join("y"))?;
+        std::fs::write(repo.join("x/f"), "x")?;
+        std::fs::write(repo.join("y/f"), "y")?;
+        git(&repo, &["add", "."])?;
+        commit(&repo)?;
+        git(&repo, &["branch", "old"])?;
+        git(&repo, &["sparse-checkout", "set", "x"])?;
+        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        assert_eq!(git(&wt.path, &["ls-files", "-t"])?, b"H x/f\nS y/f\n");
+        assert!(!wt.path.join("y").exists());
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_existing_branch_does_not_clone_assume_unchanged_edit() -> TestResult {
+        let repo = temp_repo("assume-unchanged")?;
+        std::fs::write(repo.join("a"), "a")?;
+        git(&repo, &["add", "a"])?;
+        commit(&repo)?;
+        git(&repo, &["branch", "old"])?;
+        git(&repo, &["update-index", "--assume-unchanged", "a"])?;
+        std::fs::write(repo.join("a"), "EDIT")?;
+        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        assert_eq!(std::fs::read(wt.path.join("a"))?, b"a");
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_existing_branch_does_not_copy_untracked_file_through_symlink() -> TestResult {
+        let repo = temp_repo("symlink")?;
+        let outside = repo.with_file_name("outside");
+        create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, repo.join("d"))?;
+        git(&repo, &["add", "d"])?;
+        commit(&repo)?;
+        git(&repo, &["branch", "old"])?;
+        git(&repo, &["rm", "-q", "d"])?;
+        create_dir_all(repo.join("d"))?;
+        std::fs::write(repo.join("d/t"), "t")?;
+        git(&repo, &["add", "d/t"])?;
+        commit(&repo)?;
+        std::fs::write(repo.join("d/u"), "secret")?;
+        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        assert!(!outside.join("u").exists());
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_existing_branch_checks_out_file_whose_branch_attributes_differ() -> TestResult {
+        let repo = temp_repo("attributes")?;
+        std::fs::write(repo.join("a.txt"), "l1\nl2\n")?;
+        git(&repo, &["add", "a.txt"])?;
+        commit(&repo)?;
+        git(&repo, &["checkout", "-q", "-b", "old"])?;
+        std::fs::write(repo.join(".gitattributes"), "*.txt eol=crlf\n")?;
+        git(&repo, &["add", ".gitattributes"])?;
+        commit(&repo)?;
+        git(&repo, &["checkout", "-q", "-"])?;
+        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        assert_eq!(std::fs::read(wt.path.join("a.txt"))?, b"l1\r\nl2\r\n");
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_existing_branch_checks_out_file_whose_source_bytes_differ_under_same_attributes() -> TestResult {
+        let repo = temp_repo("same-attributes")?;
+        std::fs::write(repo.join("a.txt"), "l1\nl2\n")?;
+        git(&repo, &["add", "a.txt"])?;
+        commit(&repo)?;
+        git(&repo, &["checkout", "-q", "-b", "old"])?;
+        std::fs::write(repo.join(".gitattributes"), "*.txt eol=crlf\n")?;
+        git(&repo, &["add", ".gitattributes"])?;
+        commit(&repo)?;
+        git(&repo, &["checkout", "-q", "-"])?;
+        std::fs::write(repo.join(".gitattributes"), "*.txt eol=crlf\n")?;
+        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        assert_eq!(std::fs::read(wt.path.join("a.txt"))?, b"l1\r\nl2\r\n");
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_existing_branch_opens_branch_with_crlf_blob_under_text_attribute() -> TestResult {
+        let repo = temp_repo("crlf-blob")?;
+        std::fs::write(repo.join("w.txt"), "a\r\n")?;
+        git(&repo, &["add", "w.txt"])?;
+        commit(&repo)?;
+        std::fs::write(repo.join(".gitattributes"), "*.txt text\n")?;
+        git(&repo, &["add", ".gitattributes"])?;
+        commit(&repo)?;
+        git(&repo, &["branch", "old"])?;
+        git(&repo, &["checkout", "-q", "-b", "other"])?;
+        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b" M w.txt\n");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_existing_branch_checks_out_text_file_under_core_eol_crlf() -> TestResult {
+        let repo = temp_repo("core-eol-crlf")?;
+        git(&repo, &["config", "core.eol", "crlf"])?;
+        std::fs::write(repo.join("a.txt"), "l1\nl2\n")?;
+        git(&repo, &["add", "a.txt"])?;
+        commit(&repo)?;
+        git(&repo, &["checkout", "-q", "-b", "old"])?;
+        std::fs::write(repo.join(".gitattributes"), "*.txt text\n")?;
+        git(&repo, &["add", ".gitattributes"])?;
+        commit(&repo)?;
+        git(&repo, &["checkout", "-q", "-"])?;
+        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        assert_eq!(std::fs::read(wt.path.join("a.txt"))?, b"l1\r\nl2\r\n");
+        assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn create_failure_removes_worktree_holding_read_only_copied_directories() -> TestResult {
+        let repo = temp_repo("failure")?;
+        std::fs::write(repo.join("a"), "a")?;
+        git(&repo, &["add", "a"])?;
+        commit(&repo)?;
+        let read_only = ["r1", "r3", "r4", "r5"];
+        for name in read_only {
+            create_dir_all(repo.join(name))?;
+            std::fs::write(repo.join(name).join("f"), "f")?;
+            std::fs::set_permissions(repo.join(name), std::fs::Permissions::from_mode(0o555))?;
+        }
+        create_dir_all(repo.join("r2/locked"))?;
+        std::fs::set_permissions(repo.join("r2/locked"), std::fs::Permissions::from_mode(0o000))?;
+        let created = Worktree::create(&repo, Some("bad"));
+        std::fs::set_permissions(repo.join("r2/locked"), std::fs::Permissions::from_mode(0o755))?;
+        for name in read_only {
+            std::fs::set_permissions(repo.join(name), std::fs::Permissions::from_mode(0o755))?;
+        }
+        assert!(matches!(created, Err(WorktreeErr::CopyFailed { .. })));
+        assert!(!repo.with_file_name("repo.worktrees").join("bad").exists());
+        assert_eq!(Worktree::list(Some(&repo))?.len(), 1);
+        assert!(git(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/bad"]).is_err());
+        Ok(remove_temp(&repo)?)
+    }
 }
 

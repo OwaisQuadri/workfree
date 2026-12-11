@@ -155,7 +155,12 @@ fn main() -> ExitCode {
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| Worktree::create(&cwd, name.as_deref()));
             match created {
-                Ok(wt) => println!("{}", format_path(&wt.path)),
+                Ok((wt, is_cloned)) => {
+                    if !is_cloned {
+                        eprintln!("wf: warning: this disk cannot make copy-on-write clones; the new worktree uses full disk space");
+                    }
+                    println!("{}", format_path(&wt.path));
+                }
                 Err(e) => {
                     eprintln!("wf: {e}");
                     code = ExitCode::FAILURE;
