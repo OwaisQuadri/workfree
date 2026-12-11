@@ -175,9 +175,13 @@ impl Worktree {
     pub fn is_main(&self) -> bool { self.is_main }
 
     pub fn containing<'a>(wts: &'a [Worktree], dir: &Path) -> Option<&'a Worktree> {
-        wts.iter()
-            .filter(|wt| dir.starts_with(&wt.path))
-            .max_by_key(|wt| wt.path.as_os_str().len())
+        let by_identity: HashMap<(u64, u64), &Worktree> = wts.iter()
+            .filter_map(|wt| std::fs::metadata(&wt.path).ok().map(|m| ((m.dev(), m.ino()), wt)))
+            .collect();
+        dir.ancestors().find_map(|ancestor| {
+            let m = std::fs::metadata(ancestor).ok()?;
+            by_identity.get(&(m.dev(), m.ino())).copied()
+        })
     }
 
     pub fn find<'a>(wts: &'a [Worktree], id: &str) -> Option<&'a Worktree> {
@@ -303,11 +307,19 @@ impl Worktree {
         if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
         if self.is_locked { return Err(WorktreeErr::Locked(self.path.clone())) }
         let main = worktrees.iter().find(|wt| wt.is_main).ok_or(WorktreeErr::NotGitRepo)?;
-        if let Some(inner) = worktrees.iter().find(|wt| wt.path != self.path && wt.path.starts_with(&self.path)) {
-            return Err(WorktreeErr::ContainsWorktree { path: self.path.clone(), inner: inner.path.clone() })
-        }
         if std::fs::symlink_metadata(self.path.join(git_path(&self.path, "index.lock")?)).is_ok() {
             return Err(WorktreeErr::IndexLocked(self.path.clone()))
+        }
+        let nested = self.nested_repositories()?;
+        let registered: HashSet<(u64, u64)> = worktrees.iter()
+            .filter_map(|wt| std::fs::metadata(&wt.path).ok())
+            .map(|m| (m.dev(), m.ino()))
+            .collect();
+        if let Some(inner) = nested.iter().find(|dir| std::fs::metadata(dir).is_ok_and(|m| registered.contains(&(m.dev(), m.ino())))) {
+            return Err(WorktreeErr::ContainsWorktree { path: self.path.clone(), inner: inner.clone() })
+        }
+        if !is_forced && let Some(first) = nested.first() {
+            return Err(WorktreeErr::NestedRepository { path: self.path.clone(), nested: first.clone() })
         }
         let checkpoint = if is_forced { None } else { self.checkpoint()? };
         self.remove(main).map_err(|e| match &checkpoint {
@@ -315,6 +327,15 @@ impl Worktree {
             None => e,
         })?;
         Ok(checkpoint)
+    }
+
+    fn nested_repositories(&self) -> Result<Vec<PathBuf>, WorktreeErr> {
+        let device = std::fs::metadata(&self.path).map_err(|e| WorktreeErr::Unreadable { path: self.path.clone(), source: e })?.dev();
+        let mut found = Vec::new();
+        find_git_entries(&self.path, device, true, &mut found)?;
+        let modules = self.path.join(git_path(&self.path, "modules")?);
+        if std::fs::symlink_metadata(&modules).is_ok() { found.push(modules) }
+        Ok(found)
     }
 
     fn remove(&self, main: &Worktree) -> Result<(), WorktreeErr> {
@@ -393,14 +414,6 @@ impl Worktree {
         }
         let add = if is_index_missing { ["add", "--ignore-removal", "--sparse", "."].as_slice() } else { ["add", "-A", "--sparse"].as_slice() };
         git_with_stdin(&self.path, index, add, &[], b'\0')?;
-        let entries = git_with_stdin(&self.path, index, &["ls-files", "-s", "-z"], &[], b'\0')?;
-        let nested_repository = index_entries(&entries)
-            .filter(|(meta, _)| meta.starts_with(b"160000 "))
-            .map(|(_, path)| self.path.join(OsStr::from_bytes(path)))
-            .find(|path| std::fs::symlink_metadata(path.join(".git")).is_ok());
-        if let Some(nested) = nested_repository {
-            return Err(WorktreeErr::NestedRepository { path: self.path.clone(), nested })
-        }
         let tree = git_with_stdin(&self.path, index, &["write-tree"], &[], b'\0')?;
         let tree = String::from_utf8(tree).map_err(|_| WorktreeErr::DecodeError)?;
         let tree = tree.trim_end();
@@ -615,6 +628,22 @@ fn replicate_entry(src: &Path, dst: &Path, file_type: FileType, wf_ignore: &Giti
     Ok(())
 }
 
+fn find_git_entries(dir: &Path, device: u64, is_root: bool, found: &mut Vec<PathBuf>) -> Result<(), WorktreeErr> {
+    let unreadable = |e: std::io::Error| WorktreeErr::Unreadable { path: dir.to_path_buf(), source: e };
+    for entry in std::fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        if entry.file_name().as_bytes().eq_ignore_ascii_case(b".git") {
+            if !is_root { found.push(dir.to_path_buf()) }
+            continue
+        }
+        if !entry.file_type().map_err(unreadable)?.is_dir() { continue }
+        let path = entry.path();
+        if entry.metadata().map_err(unreadable)?.dev() != device { return Err(WorktreeErr::MountedVolume(path)) }
+        find_git_entries(&path, device, false, found)?;
+    }
+    Ok(())
+}
+
 fn make_dirs_owner_writable(dir: &Path) {
     let Ok(metadata) = std::fs::symlink_metadata(dir) else { return };
     if !metadata.is_dir() { return }
@@ -781,6 +810,16 @@ pub enum WorktreeErr {
 
     #[error("{} contains the worktree {}; close that one first", path.display(), inner.display())]
     ContainsWorktree { path: PathBuf, inner: PathBuf },
+
+    #[error("could not read {}: {source}; close must check every folder", path.display())]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{} is a mounted volume; unmount it before closing", .0.display())]
+    MountedVolume(PathBuf),
 
     #[error("could not remove {}: {source}", path.display())]
     RemoveFailed {
@@ -1340,6 +1379,97 @@ mod tests {
         assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"c\n");
         assert_eq!(std::fs::read(wt.join("a"))?, b"edited");
         git(&repo, &["worktree", "unlock", &wt.to_string_lossy()])?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_inner_worktree_registered_with_other_case() -> TestResult {
+        let (repo, wt) = feat_worktree("close-inner-other-case")?;
+        std::fs::write(repo.join(".git/info/exclude"), ".wt/\n")?;
+        let inner = wt.with_file_name("FEAT").join(".wt/inner");
+        git(&repo, &["worktree", "add", "-q", "-b", "inner", &inner.to_string_lossy()])?;
+        std::fs::write(inner.join("a"), "inner work")?;
+        assert!(Worktree::list(Some(&repo))?.iter().any(|w| w.path == inner));
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::ContainsWorktree { .. })));
+        assert!(matches!(close(&repo, &wt, true), Err(WorktreeErr::ContainsWorktree { .. })));
+        assert_eq!(std::fs::read(inner.join("a"))?, b"inner work");
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"c\n");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_force_removes_worktree_with_prunable_inner_worktree() -> TestResult {
+        let (repo, wt) = feat_worktree("close-prunable-inner")?;
+        std::fs::write(repo.join(".git/info/exclude"), ".wt/\n")?;
+        let inner = wt.join(".wt/inner");
+        git(&repo, &["worktree", "add", "-q", "-b", "inner", &inner.to_string_lossy()])?;
+        std::fs::remove_dir_all(&inner)?;
+        close(&repo, &wt, true)?;
+        assert!(!wt.exists());
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_submodule_repository_left_in_worktree_git_dir() -> TestResult {
+        let sub = temp_repo("close-modules-sub")?;
+        std::fs::write(sub.join("s"), "s")?;
+        git(&sub, &["add", "s"])?;
+        commit(&sub)?;
+        let (repo, wt) = feat_worktree("close-modules")?;
+        git(&wt, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.to_string_lossy(), "sm"])?;
+        commit(&wt)?;
+        std::fs::write(wt.join("sm/t"), "t")?;
+        git(&wt.join("sm"), &["add", "t"])?;
+        commit(&wt.join("sm"))?;
+        let unpushed = git(&wt.join("sm"), &["rev-parse", "HEAD"])?;
+        git(&wt, &["submodule", "deinit", "-q", "-f", "sm"])?;
+        let modules = wt.join(git_path(&wt, "modules")?);
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NestedRepository { nested, .. }) if nested == modules));
+        assert_eq!(git(&modules.join("sm"), &["rev-parse", "HEAD"])?, unpushed);
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_unreadable_folder() -> TestResult {
+        let (repo, wt) = feat_worktree("close-unreadable")?;
+        create_dir_all(wt.join("locked"))?;
+        std::fs::set_permissions(wt.join("locked"), std::fs::Permissions::from_mode(0o000))?;
+        let closed = close(&repo, &wt, false);
+        let forced = close(&repo, &wt, true);
+        std::fs::set_permissions(wt.join("locked"), std::fs::Permissions::from_mode(0o755))?;
+        assert!(matches!(closed, Err(WorktreeErr::Unreadable { .. })));
+        assert!(matches!(forced, Err(WorktreeErr::Unreadable { .. })));
+        assert!(wt.exists());
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_plain_repository_in_ignored_folder_without_force() -> TestResult {
+        let (repo, wt) = feat_worktree("close-ignored-repository")?;
+        std::fs::write(repo.join(".git/info/exclude"), "ignored/\n")?;
+        let nested = wt.join("ignored/repo");
+        create_dir_all(&nested)?;
+        git(&nested, &["init", "-q"])?;
+        std::fs::write(nested.join("n"), "n")?;
+        git(&nested, &["add", "n"])?;
+        commit(&nested)?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NestedRepository { .. })));
+        assert!(git(&nested, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok());
+        assert_eq!(close(&repo, &wt, true)?, None);
+        assert!(!wt.exists());
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_from_current_directory_with_other_case() -> TestResult {
+        let (repo, wt) = feat_worktree("close-current-other-case")?;
+        create_dir_all(wt.join("sub"))?;
+        let wts = Worktree::list(Some(&repo))?;
+        let current = Worktree::containing(&wts, &wt.with_file_name("FEAT").join("sub")).ok_or("no worktree contains the other-case path")?;
+        assert_eq!(current.path, wt);
+        current.close(&wts, false)?;
+        assert!(!wt.exists());
         Ok(remove_temp(&repo)?)
     }
 
