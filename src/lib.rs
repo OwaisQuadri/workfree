@@ -389,7 +389,7 @@ impl Worktree {
                 return Err(WorktreeErr::OperationInProgress { path: self.path.clone(), operation })
             }
         }
-        if self.branch.is_none() && git(&self.path, &["for-each-ref", "--contains", "HEAD"])?.is_empty() {
+        if self.branch.is_none() && git(&self.path, &["-c", NO_HOOKS, "for-each-ref", "--contains", "HEAD"])?.is_empty() {
             return Err(WorktreeErr::DetachedUnreachable(self.path.clone()))
         }
         let index = self.path.join(git_path(&self.path, "index")?);
@@ -408,13 +408,13 @@ impl Worktree {
 
     fn commit_checkpoint(&self, checkpoint_index: &Path, is_index_missing: bool) -> Result<Option<String>, WorktreeErr> {
         let index = Some(checkpoint_index);
-        let head = git(&self.path, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+        let head = git(&self.path, &["-c", NO_HOOKS, "rev-parse", "--verify", "-q", "HEAD"]).ok();
         let head = head.map(String::from_utf8).transpose().map_err(|_| WorktreeErr::DecodeError)?;
         let head = head.as_deref().map(str::trim_end);
         if is_index_missing && let Some(head) = head {
-            git_with_stdin(&self.path, index, &["read-tree", head], &[], b'\0')?;
+            git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "read-tree", head], &[], b'\0')?;
         }
-        let flagged_entries = git(&self.path, &["ls-files", "-v", "-z"])?;
+        let flagged_entries = git(&self.path, &["-c", NO_HOOKS, "ls-files", "-v", "-z"])?;
         let flagged: Vec<&[u8]> = flagged_entries.split(|b| *b == 0)
             .filter_map(|entry| entry.split_first())
             .filter(|(tag, _)| tag.is_ascii_lowercase() || **tag == b'S')
@@ -427,23 +427,23 @@ impl Worktree {
             .filter(|path| std::fs::symlink_metadata(self.path.join(OsStr::from_bytes(path))).is_ok_and(|m| !m.is_dir()))
             .collect();
         if !flagged.is_empty() {
-            git_with_stdin(&self.path, index, &["update-index", "--force-remove", "-z", "--stdin"], &flagged, b'\0')?;
+            git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "update-index", "--force-remove", "-z", "--stdin"], &flagged, b'\0')?;
         }
         if !flagged_files.is_empty() {
-            git_with_stdin(&self.path, index, &["update-index", "--add", "-z", "--stdin"], &flagged_files, b'\0')?;
+            git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "update-index", "--add", "-z", "--stdin"], &flagged_files, b'\0')?;
         }
-        let add = if is_index_missing { ["add", "--ignore-removal", "--sparse", "."].as_slice() } else { ["add", "-A", "--sparse"].as_slice() };
+        let add = if is_index_missing { ["-c", NO_HOOKS, "add", "--ignore-removal", "--sparse", "."].as_slice() } else { ["-c", NO_HOOKS, "add", "-A", "--sparse"].as_slice() };
         git_with_stdin(&self.path, index, add, &[], b'\0')?;
-        let tree = git_with_stdin(&self.path, index, &["write-tree"], &[], b'\0')?;
+        let tree = git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "write-tree"], &[], b'\0')?;
         let tree = String::from_utf8(tree).map_err(|_| WorktreeErr::DecodeError)?;
         let tree = tree.trim_end();
         let head_tree = match head {
-            Some(head) => git(&self.path, &["rev-parse", &format!("{head}^{{tree}}")])?,
-            None => git(&self.path, &["hash-object", "-t", "tree", "/dev/null"])?,
+            Some(head) => git(&self.path, &["-c", NO_HOOKS, "rev-parse", &format!("{head}^{{tree}}")])?,
+            None => git(&self.path, &["-c", NO_HOOKS, "hash-object", "-t", "tree", "/dev/null"])?,
         };
         if head_tree.trim_ascii_end() == tree.as_bytes() { return Ok(None) }
         let Some(branch) = &self.branch else { return Err(WorktreeErr::DetachedWithChanges(self.path.clone())) };
-        let mut commit_tree = vec!["commit-tree", tree];
+        let mut commit_tree = vec!["-c", NO_HOOKS, "commit-tree", tree];
         if let Some(head) = head {
             commit_tree.extend(["-p", head]);
         }
@@ -451,8 +451,8 @@ impl Worktree {
         let commit = git(&self.path, &commit_tree)?;
         let commit = String::from_utf8(commit).map_err(|_| WorktreeErr::DecodeError)?;
         let commit = commit.trim_end();
-        git(&self.path, &["update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), commit, head.unwrap_or("")])?;
-        let sha = git(&self.path, &["rev-parse", "--short", commit])?;
+        git(&self.path, &["-c", NO_HOOKS, "update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), commit, head.unwrap_or("")])?;
+        let sha = git(&self.path, &["-c", NO_HOOKS, "rev-parse", "--short", commit])?;
         let sha = String::from_utf8(sha).map_err(|_| WorktreeErr::DecodeError)?;
         Ok(Some(sha.trim_end().to_owned()))
     }
@@ -681,6 +681,8 @@ fn make_dirs_owner_writable(dir: &Path) {
 const CHECKOUT_ATTRIBUTES: [&str; 6] = ["filter", "ident", "working-tree-encoding", "crlf", "eol", "text"];
 
 const CLONE_NOFOLLOW: u32 = 0x0001;
+
+const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 
 fn clone_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let src = CString::new(src.as_os_str().as_bytes())?;
@@ -1298,6 +1300,22 @@ mod tests {
         std::fs::write(wt.join("new"), "untracked")?;
         assert!(close(&repo, &wt, false)?.is_some());
         assert_eq!(git(&repo, &["show", "feat:new"])?, b"untracked");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_checkpoint_runs_no_hooks() -> TestResult {
+        let (repo, wt) = feat_worktree("close-no-hooks")?;
+        let log = repo.with_file_name("hooks.log");
+        for hook in ["reference-transaction", "post-index-change"] {
+            let script = repo.join(".git/hooks").join(hook);
+            std::fs::write(&script, format!("#!/bin/sh\necho {hook} >> '{}'\nexit 1\n", log.display()))?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::write(wt.join("a"), "edited")?;
+        assert!(close(&repo, &wt, false)?.is_some());
+        assert_eq!(git(&repo, &["show", "feat:a"])?, b"edited");
+        assert!(!log.exists());
         Ok(remove_temp(&repo)?)
     }
 
