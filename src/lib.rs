@@ -1274,6 +1274,19 @@ mod tests {
     }
 
     #[test]
+    fn close_no_checkout_worktree_with_index_follows_git_staged_deletions() -> TestResult {
+        let (repo, _) = feat_worktree("close-no-checkout-index")?;
+        let path = repo.with_file_name("repo.worktrees").join("noco");
+        git(&repo, &["worktree", "add", "-q", "--no-checkout", "-b", "noco", &path.to_string_lossy()])?;
+        std::fs::write(path.join("new"), "new")?;
+        git(&path, &["add", "new"])?;
+        assert!(close(&repo, &path, false)?.is_some());
+        assert_eq!(git(&repo, &["ls-tree", "-r", "--name-only", "noco"])?, b"new\n");
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "noco"])?, b"wf: checkpoint\n");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
     fn close_refuses_index_lock_with_and_without_force() -> TestResult {
         let (repo, wt) = feat_worktree("close-index-lock")?;
         std::fs::write(wt.join("a"), "edited")?;
