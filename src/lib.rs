@@ -17,6 +17,7 @@ pub struct Worktree {
     pub path: PathBuf,
     pub branch: Option<String>,
     is_main: bool,
+    is_locked: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -33,8 +34,8 @@ impl WorktreeStorage {
 
 impl Worktree {
 
-    fn new(path: PathBuf, branch: Option<String>, is_main: bool) -> Self {
-        Self { path, branch, is_main }
+    fn new(path: PathBuf, branch: Option<String>, is_main: bool, is_locked: bool) -> Self {
+        Self { path, branch, is_main, is_locked }
     }
 
     pub fn storage_used(&self) -> Result<WorktreeStorage, WorktreeErr> { 
@@ -221,6 +222,7 @@ impl Worktree {
 
                 let mut path = None;
                 let mut branch = None;
+                let mut is_locked = false;
                 let is_main = i == 0;
 
                 for line in block.lines() {
@@ -230,10 +232,13 @@ impl Worktree {
                     if let Some(_branch) = line.strip_prefix("branch refs/heads/") {
                         branch = Some(String::from(_branch)); 
                     }
+                    if line == "locked" || line.starts_with("locked ") {
+                        is_locked = true;
+                    }
                 }
                 let Some(path) = path else { continue };
 
-                let wt = Worktree::new(path, branch, is_main);
+                let wt = Worktree::new(path, branch, is_main, is_locked);
                 wts.push(wt);
 
             }
@@ -279,7 +284,7 @@ impl Worktree {
         }
         let filled = if is_existing_branch { self.check_out_branch(target, wts) } else { self.replicate(target, wts) };
         match filled {
-            Ok(is_cloned) => Ok((Worktree::new(target.to_path_buf(), Some(branch.to_owned()), false), is_cloned)),
+            Ok(is_cloned) => Ok((Worktree::new(target.to_path_buf(), Some(branch.to_owned()), false, false), is_cloned)),
             Err(e) => {
                 make_dirs_owner_writable(target);
                 let _ = Command::new("git").current_dir(&self.path).args(["worktree", "remove", "--force"]).arg(target).output();
@@ -296,6 +301,7 @@ impl Worktree {
 
     pub fn close(&self, main: &Worktree, is_forced: bool) -> Result<Option<String>, WorktreeErr> {
         if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
+        if self.is_locked { return Err(WorktreeErr::Locked(self.path.clone())) }
         let checkpoint = if is_forced { None } else { self.checkpoint()? };
         make_dirs_owner_writable(&self.path);
         let out = Command::new("git")
@@ -304,7 +310,7 @@ impl Worktree {
             .arg(&self.path)
             .output()
             .map_err(|_| WorktreeErr::GitError)?;
-        if !out.status.success() {
+        if !out.status.success() && Worktree::list(Some(&main.path))?.iter().any(|wt| wt.path == self.path) {
             return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
         }
         if std::fs::symlink_metadata(&self.path).is_ok() {
@@ -314,11 +320,67 @@ impl Worktree {
     }
 
     fn checkpoint(&self) -> Result<Option<String>, WorktreeErr> {
-        if git(&self.path, &["status", "--porcelain"])?.is_empty() { return Ok(None) }
-        if self.branch.is_none() { return Err(WorktreeErr::DetachedWithChanges(self.path.clone())) }
-        git(&self.path, &["add", "-A"])?;
-        git(&self.path, &["commit", "--no-verify", "-q", "-m", "wf: checkpoint"])?;
-        let sha = git(&self.path, &["rev-parse", "--short", "HEAD"])?;
+        let operations = [
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase"),
+            ("MERGE_HEAD", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("BISECT_LOG", "bisect"),
+        ];
+        for (name, operation) in operations {
+            if std::fs::symlink_metadata(self.path.join(git_path(&self.path, name)?)).is_ok() {
+                return Err(WorktreeErr::OperationInProgress { path: self.path.clone(), operation })
+            }
+        }
+        if self.branch.is_none() && git(&self.path, &["for-each-ref", "--contains", "HEAD"])?.is_empty() {
+            return Err(WorktreeErr::DetachedUnreachable(self.path.clone()))
+        }
+        let index = self.path.join(git_path(&self.path, "index")?);
+        let checkpoint_index = self.path.join(git_path(&self.path, "wf-checkpoint-index")?);
+        let checkpoint = std::fs::copy(&index, &checkpoint_index)
+            .map_err(|e| WorktreeErr::CopyFailed { path: index, source: e })
+            .and_then(|_| self.commit_checkpoint(&checkpoint_index));
+        let _ = std::fs::remove_file(&checkpoint_index);
+        checkpoint
+    }
+
+    fn commit_checkpoint(&self, checkpoint_index: &Path) -> Result<Option<String>, WorktreeErr> {
+        let index = Some(checkpoint_index);
+        let flagged_entries = git(&self.path, &["ls-files", "-v", "-z"])?;
+        let flagged: Vec<&[u8]> = flagged_entries.split(|b| *b == 0)
+            .filter_map(|entry| entry.split_first())
+            .filter(|(tag, _)| tag.is_ascii_lowercase() || **tag == b'S')
+            .filter_map(|(_, rest)| rest.strip_prefix(b" "))
+            .filter(|path| std::fs::symlink_metadata(self.path.join(OsStr::from_bytes(path))).is_ok())
+            .collect();
+        if !flagged.is_empty() {
+            git_with_stdin(&self.path, index, &["update-index", "--force-remove", "-z", "--stdin"], &flagged, b'\0')?;
+            git_with_stdin(&self.path, index, &["update-index", "--add", "-z", "--stdin"], &flagged, b'\0')?;
+        }
+        git_with_stdin(&self.path, index, &["add", "-A", "--sparse"], &[], b'\0')?;
+        let entries = git_with_stdin(&self.path, index, &["ls-files", "-s", "-z"], &[], b'\0')?;
+        let nested_repository = index_entries(&entries)
+            .filter(|(meta, _)| meta.starts_with(b"160000 "))
+            .map(|(_, path)| self.path.join(OsStr::from_bytes(path)))
+            .find(|path| std::fs::symlink_metadata(path.join(".git")).is_ok());
+        if let Some(nested) = nested_repository {
+            return Err(WorktreeErr::NestedRepository { path: self.path.clone(), nested })
+        }
+        let tree = git_with_stdin(&self.path, index, &["write-tree"], &[], b'\0')?;
+        let tree = String::from_utf8(tree).map_err(|_| WorktreeErr::DecodeError)?;
+        let tree = tree.trim_end();
+        let head_tree = git(&self.path, &["rev-parse", "HEAD^{tree}"])?;
+        if head_tree.trim_ascii_end() == tree.as_bytes() { return Ok(None) }
+        let Some(branch) = &self.branch else { return Err(WorktreeErr::DetachedWithChanges(self.path.clone())) };
+        let head = git(&self.path, &["rev-parse", "HEAD"])?;
+        let head = String::from_utf8(head).map_err(|_| WorktreeErr::DecodeError)?;
+        let head = head.trim_end();
+        let commit = git(&self.path, &["commit-tree", tree, "-p", head, "-m", "wf: checkpoint"])?;
+        let commit = String::from_utf8(commit).map_err(|_| WorktreeErr::DecodeError)?;
+        let commit = commit.trim_end();
+        git(&self.path, &["update-ref", &format!("refs/heads/{branch}"), commit, head])?;
+        let sha = git(&self.path, &["rev-parse", "--short", commit])?;
         let sha = String::from_utf8(sha).map_err(|_| WorktreeErr::DecodeError)?;
         Ok(Some(sha.trim_end().to_owned()))
     }
@@ -379,7 +441,7 @@ impl Worktree {
         let source_entries: HashMap<&[u8], &[u8]> = index_entries(&source_index).map(|(meta, path)| (path, meta)).collect();
         let edited: HashSet<&[u8]> = source_edits.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
         let (clonable, mut from_git) = split_clonable(index_entries(&target_index), &source_entries, &edited);
-        let target_attributes = git_with_stdin(target, &[["check-attr", "--cached", "-z", "--stdin"].as_slice(), &CHECKOUT_ATTRIBUTES].concat(), &clonable, b'\0')?;
+        let target_attributes = git_with_stdin(target, None, &[["check-attr", "--cached", "-z", "--stdin"].as_slice(), &CHECKOUT_ATTRIBUTES].concat(), &clonable, b'\0')?;
         let target_fields: Vec<&[u8]> = target_attributes.split(|b| *b == 0).collect();
         let mut target_records = target_fields.as_chunks::<{ 3 * CHECKOUT_ATTRIBUTES.len() }>().0.iter();
         let is_autocrlf = git(target, &["config", "--type=bool", "--get", "core.autocrlf"]).is_ok_and(|out| out.trim_ascii_end() == b"true");
@@ -402,7 +464,7 @@ impl Worktree {
             is_written_unchanged && is_regular_file && is_line_safe
         });
         from_git.extend(unhashable);
-        let source_hashes = git_with_stdin(&self.path, &["hash-object", "--no-filters", "--stdin-paths"], &hashable, b'\n')?;
+        let source_hashes = git_with_stdin(&self.path, None, &["hash-object", "--no-filters", "--stdin-paths"], &hashable, b'\n')?;
         let mut source_hashes = source_hashes.split(|b| *b == b'\n');
         let (clonable, changed): (Vec<&[u8]>, Vec<&[u8]>) = hashable.into_iter().partition(|path| {
             let source_hash = source_hashes.next();
@@ -433,7 +495,7 @@ impl Worktree {
         }
 
         if !from_git.is_empty() {
-            git_with_stdin(target, &["checkout-index", "-f", "-z", "--stdin"], &from_git, b'\0')?;
+            git_with_stdin(target, None, &["checkout-index", "-f", "-z", "--stdin"], &from_git, b'\0')?;
         }
         git(target, &["update-index", "-q", "--refresh"])?;
 
@@ -557,8 +619,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeErr> {
     Ok(out.stdout)
 }
 
-fn git_with_stdin(dir: &Path, args: &[&str], paths: &[&[u8]], separator: u8) -> Result<Vec<u8>, WorktreeErr> {
-    let mut child = Command::new("git")
+fn git_with_stdin(dir: &Path, index: Option<&Path>, args: &[&str], paths: &[&[u8]], separator: u8) -> Result<Vec<u8>, WorktreeErr> {
+    let mut cmd = Command::new("git");
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = cmd
         .current_dir(dir)
         .args(args)
         .stdin(Stdio::piped())
@@ -651,6 +717,18 @@ pub enum WorktreeErr {
 
     #[error("{} has a detached HEAD and uncommitted changes; check out a branch to keep them, or use --force to discard them", .0.display())]
     DetachedWithChanges(PathBuf),
+
+    #[error("{} is locked; run git worktree unlock {} first", .0.display(), .0.display())]
+    Locked(PathBuf),
+
+    #[error("{} has a {operation} in progress; finish or abort it, or use --force to discard it", path.display())]
+    OperationInProgress { path: PathBuf, operation: &'static str },
+
+    #[error("{} has a detached HEAD on commits no branch contains; create a branch to keep them, or use --force to discard them", .0.display())]
+    DetachedUnreachable(PathBuf),
+
+    #[error("{} contains the git repository {}; its own commits and changes would be lost, use --force to discard them", path.display(), nested.display())]
+    NestedRepository { path: PathBuf, nested: PathBuf },
 
     #[error("could not remove {}: {source}", path.display())]
     RemoveFailed {
@@ -818,8 +896,8 @@ mod tests {
         create_dir_all(&folder_named_feat)?;
         create_dir_all(&branch_feat)?;
         let wts = [
-            Worktree { path: folder_named_feat, branch: Some("main".to_owned()), is_main: true },
-            Worktree { path: branch_feat.clone(), branch: Some("feat".to_owned()), is_main: false },
+            Worktree { path: folder_named_feat, branch: Some("main".to_owned()), is_main: true, is_locked: false },
+            Worktree { path: branch_feat.clone(), branch: Some("feat".to_owned()), is_main: false, is_locked: false },
         ];
         let found = Worktree::find(&wts, "feat").map(|wt| wt.path.clone());
         std::fs::remove_dir_all(&root)?;
@@ -1005,6 +1083,105 @@ mod tests {
         assert_eq!(git(&repo, &["show", "feat:a"])?, b"edited");
         assert_eq!(git(&repo, &["show", "feat:new"])?, b"untracked");
         assert!(git(&repo, &["cat-file", "-e", "feat:build.log"]).is_err());
+        Ok(remove_temp(&repo)?)
+    }
+
+    fn feat_worktree(name: &str) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        let repo = temp_repo(name)?;
+        git(&repo, &["config", "user.name", "a"])?;
+        git(&repo, &["config", "user.email", "a@b"])?;
+        std::fs::write(repo.join("a"), "a")?;
+        git(&repo, &["add", "."])?;
+        commit(&repo)?;
+        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        Ok((repo, wt.path))
+    }
+
+    fn close(repo: &Path, path: &Path, is_forced: bool) -> Result<Option<String>, WorktreeErr> {
+        let wts = Worktree::list(Some(repo))?;
+        let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
+        let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
+        wt.close(main, is_forced)
+    }
+
+    #[test]
+    fn close_keeps_untracked_file_when_status_hides_untracked_files() -> TestResult {
+        let (repo, wt) = feat_worktree("close-hidden-untracked")?;
+        git(&repo, &["config", "status.showUntrackedFiles", "no"])?;
+        std::fs::write(wt.join("new"), "untracked")?;
+        assert!(close(&repo, &wt, false)?.is_some());
+        assert_eq!(git(&repo, &["show", "feat:new"])?, b"untracked");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_rebase_in_progress() -> TestResult {
+        let (repo, wt) = feat_worktree("close-rebase")?;
+        create_dir_all(wt.join(git_path(&wt, "rebase-merge")?))?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::OperationInProgress { operation: "rebase", .. })));
+        assert!(wt.exists());
+        assert_eq!(Worktree::list(Some(&repo))?.len(), 2);
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_nested_repository_with_its_own_commit() -> TestResult {
+        let (repo, wt) = feat_worktree("close-nested")?;
+        let nested = wt.join("nested");
+        create_dir_all(&nested)?;
+        git(&nested, &["init", "-q"])?;
+        std::fs::write(nested.join("n"), "n")?;
+        git(&nested, &["add", "n"])?;
+        commit(&nested)?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NestedRepository { .. })));
+        assert!(git(&nested, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok());
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"c\n");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_failed_checkpoint_leaves_index_unchanged() -> TestResult {
+        let (repo, wt) = feat_worktree("close-failed")?;
+        git(&repo, &["config", "user.name", ""])?;
+        std::fs::write(wt.join("a"), "staged")?;
+        git(&wt, &["add", "a"])?;
+        std::fs::write(wt.join("a"), "unstaged")?;
+        std::fs::write(wt.join("new"), "untracked")?;
+        let status = git(&wt, &["status", "--porcelain"])?;
+        assert!(close(&repo, &wt, false).is_err());
+        assert_eq!(git(&wt, &["status", "--porcelain"])?, status);
+        assert_eq!(status, b"MM a\n?? new\n");
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"c\n");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_checkpoints_edits_hidden_by_skip_worktree_and_assume_unchanged() -> TestResult {
+        let (repo, wt) = feat_worktree("close-flagged")?;
+        std::fs::write(wt.join("b"), "b")?;
+        git(&wt, &["add", "b"])?;
+        commit(&wt)?;
+        git(&wt, &["update-index", "--skip-worktree", "a"])?;
+        git(&wt, &["update-index", "--assume-unchanged", "b"])?;
+        std::fs::write(wt.join("a"), "A")?;
+        std::fs::write(wt.join("b"), "B")?;
+        git(&wt, &["update-index", "-q", "--refresh"])?;
+        assert!(close(&repo, &wt, false)?.is_some());
+        assert_eq!(git(&repo, &["show", "feat:a"])?, b"A");
+        assert_eq!(git(&repo, &["show", "feat:b"])?, b"B");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_locked_worktree_with_and_without_force() -> TestResult {
+        let (repo, wt) = feat_worktree("close-locked")?;
+        std::fs::write(wt.join("a"), "edited")?;
+        git(&repo, &["worktree", "lock", &wt.to_string_lossy()])?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::Locked(_))));
+        assert!(matches!(close(&repo, &wt, true), Err(WorktreeErr::Locked(_))));
+        assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"c\n");
+        assert_eq!(std::fs::read(wt.join("a"))?, b"edited");
+        git(&repo, &["worktree", "unlock", &wt.to_string_lossy()])?;
         Ok(remove_temp(&repo)?)
     }
 
