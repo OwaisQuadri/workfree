@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(version = "0.0.1")]
@@ -54,15 +54,7 @@ pub enum Command {
         command: ConfigSubcommand
     },
     #[command(about = "Print the shell integration that lets `wf open`, `wf new --open`, and `wf close` change directory")]
-    Init {
-        #[arg(help = "shell to print the integration for")]
-        shell: Shell
-    },
-}
-
-#[derive(Clone, ValueEnum)]
-pub enum Shell {
-    Zsh
+    Init,
 }
 
 #[derive(Subcommand)]

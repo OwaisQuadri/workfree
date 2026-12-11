@@ -223,7 +223,7 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Init { shell: Shell::Zsh } => {
+        Command::Init => {
             print!("{}", include_str!("init.zsh"));
         }
 
