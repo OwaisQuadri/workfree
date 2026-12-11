@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr}, fs::create_dir_all, io::Write, os::unix::ffi::OsStrExt, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::Sender, time::Duration};
+use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::Write, os::unix::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::Sender, time::Duration};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::fs::FileType;
@@ -389,14 +389,14 @@ impl Worktree {
                 return Err(WorktreeErr::OperationInProgress { path: self.path.clone(), operation })
             }
         }
-        let hook_keys = match git(&self.path, &["config", "--name-only", "--get-regexp", r"^hook\..*\.command$"]) {
-            Ok(keys) => String::from_utf8(keys).map_err(|_| WorktreeErr::DecodeError)?,
-            Err(WorktreeErr::GitFailed(message)) if message.is_empty() => String::new(),
+        let hook_keys = match git(&self.path, &["config", "-z", "--name-only", "--get-regexp", r"^hook\."]) {
+            Ok(keys) => keys,
+            Err(WorktreeErr::GitFailed(message)) if message.is_empty() => Vec::new(),
             Err(e) => return Err(e),
         };
-        let mut no_hooks = vec!["-c".to_owned(), "core.hooksPath=/dev/null".to_owned(), "-c".to_owned(), "core.fsmonitor=false".to_owned()];
-        for name in hook_keys.lines().filter_map(|key| key.strip_prefix("hook.")?.strip_suffix(".command")) {
-            no_hooks.extend(["-c".to_owned(), format!("hook.{name}.enabled=false")]);
+        let mut no_hooks: Vec<OsString> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"].map(OsString::from).to_vec();
+        for name in hook_keys.split(|b| *b == 0).filter_map(|key| key.strip_prefix(b"hook.")?.strip_suffix(b".command")) {
+            no_hooks.push(OsString::from_vec([b"--config-env=hook.", name, b".enabled=WF_HOOK_OFF"].concat()));
         }
         if self.branch.is_none() && git(&self.path, &without_hooks(&no_hooks, &["for-each-ref", "--contains", "HEAD"]))?.is_empty() {
             return Err(WorktreeErr::DetachedUnreachable(self.path.clone()))
@@ -415,7 +415,7 @@ impl Worktree {
         checkpoint
     }
 
-    fn commit_checkpoint(&self, checkpoint_index: &Path, is_index_missing: bool, no_hooks: &[String]) -> Result<Option<String>, WorktreeErr> {
+    fn commit_checkpoint(&self, checkpoint_index: &Path, is_index_missing: bool, no_hooks: &[OsString]) -> Result<Option<String>, WorktreeErr> {
         let index = Some(checkpoint_index);
         let head = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", "HEAD"])).ok();
         let head = head.map(String::from_utf8).transpose().map_err(|_| WorktreeErr::DecodeError)?;
@@ -452,12 +452,12 @@ impl Worktree {
         };
         if head_tree.trim_ascii_end() == tree.as_bytes() { return Ok(None) }
         let Some(branch) = &self.branch else { return Err(WorktreeErr::DetachedWithChanges(self.path.clone())) };
-        let mut commit_tree = without_hooks(no_hooks, &["commit-tree", tree]);
+        let mut commit_tree = vec!["commit-tree", tree];
         if let Some(head) = head {
             commit_tree.extend(["-p", head]);
         }
         commit_tree.extend(["-m", "wf: checkpoint"]);
-        let commit = git(&self.path, &commit_tree)?;
+        let commit = git(&self.path, &without_hooks(no_hooks, &commit_tree))?;
         let commit = String::from_utf8(commit).map_err(|_| WorktreeErr::DecodeError)?;
         let commit = commit.trim_end();
         git(&self.path, &without_hooks(no_hooks, &["update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), commit, head.unwrap_or("")]))?;
@@ -705,12 +705,12 @@ fn is_clone_unsupported(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV))
 }
 
-fn without_hooks<'a>(no_hooks: &'a [String], args: &[&'a str]) -> Vec<&'a str> {
-    no_hooks.iter().map(String::as_str).chain(args.iter().copied()).collect()
+fn without_hooks<'a>(no_hooks: &'a [OsString], args: &[&'a str]) -> Vec<&'a OsStr> {
+    no_hooks.iter().map(OsString::as_os_str).chain(args.iter().map(|arg| OsStr::new(*arg))).collect()
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeErr> {
-    let out = Command::new("git").current_dir(dir).args(args).output().map_err(|_| WorktreeErr::GitError)?;
+fn git(dir: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>, WorktreeErr> {
+    let out = Command::new("git").current_dir(dir).env("WF_HOOK_OFF", "false").args(args).output().map_err(|_| WorktreeErr::GitError)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -720,8 +720,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeErr> {
     Ok(out.stdout)
 }
 
-fn git_with_stdin(dir: &Path, index: Option<&Path>, args: &[&str], paths: &[&[u8]], separator: u8) -> Result<Vec<u8>, WorktreeErr> {
+fn git_with_stdin(dir: &Path, index: Option<&Path>, args: &[impl AsRef<OsStr>], paths: &[&[u8]], separator: u8) -> Result<Vec<u8>, WorktreeErr> {
     let mut cmd = Command::new("git");
+    cmd.env("WF_HOOK_OFF", "false");
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
@@ -1329,6 +1330,13 @@ mod tests {
         git(&repo, &["config", "hook.wf.log.command", &script.display().to_string()])?;
         git(&repo, &["config", "--add", "hook.wf.log.event", "post-index-change"])?;
         git(&repo, &["config", "--add", "hook.wf.log.event", "reference-transaction"])?;
+        let mut config = std::fs::read(repo.join(".git/config"))?;
+        for name in [b"a=b".as_slice(), b"n\xff"] {
+            config.extend_from_slice(b"[hook \"");
+            config.extend_from_slice(name);
+            config.extend_from_slice(format!("\"]\n\tcommand = \"{}\"\n\tevent = post-index-change\n\tevent = reference-transaction\n", script.display()).as_bytes());
+        }
+        std::fs::write(repo.join(".git/config"), config)?;
         std::fs::write(wt.join("a"), "edited")?;
         assert!(close(&repo, &wt, false)?.is_some());
         assert_eq!(git(&repo, &["show", "feat:a"])?, b"edited");
