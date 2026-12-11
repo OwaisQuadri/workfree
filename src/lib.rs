@@ -389,7 +389,16 @@ impl Worktree {
                 return Err(WorktreeErr::OperationInProgress { path: self.path.clone(), operation })
             }
         }
-        if self.branch.is_none() && git(&self.path, &["-c", NO_HOOKS, "for-each-ref", "--contains", "HEAD"])?.is_empty() {
+        let hook_keys = match git(&self.path, &["config", "--name-only", "--get-regexp", r"^hook\..*\.command$"]) {
+            Ok(keys) => String::from_utf8(keys).map_err(|_| WorktreeErr::DecodeError)?,
+            Err(WorktreeErr::GitFailed(message)) if message.is_empty() => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut no_hooks = vec!["-c".to_owned(), "core.hooksPath=/dev/null".to_owned(), "-c".to_owned(), "core.fsmonitor=false".to_owned()];
+        for name in hook_keys.lines().filter_map(|key| key.strip_prefix("hook.")?.strip_suffix(".command")) {
+            no_hooks.extend(["-c".to_owned(), format!("hook.{name}.enabled=false")]);
+        }
+        if self.branch.is_none() && git(&self.path, &without_hooks(&no_hooks, &["for-each-ref", "--contains", "HEAD"]))?.is_empty() {
             return Err(WorktreeErr::DetachedUnreachable(self.path.clone()))
         }
         let index = self.path.join(git_path(&self.path, "index")?);
@@ -401,20 +410,20 @@ impl Worktree {
         } else {
             std::fs::copy(&index, &checkpoint_index).map(|_| ()).map_err(|e| WorktreeErr::CopyFailed { path: index, source: e })
         };
-        let checkpoint = copied.and_then(|_| self.commit_checkpoint(&checkpoint_index, is_index_missing));
+        let checkpoint = copied.and_then(|_| self.commit_checkpoint(&checkpoint_index, is_index_missing, &no_hooks));
         let _ = std::fs::remove_file(&checkpoint_index);
         checkpoint
     }
 
-    fn commit_checkpoint(&self, checkpoint_index: &Path, is_index_missing: bool) -> Result<Option<String>, WorktreeErr> {
+    fn commit_checkpoint(&self, checkpoint_index: &Path, is_index_missing: bool, no_hooks: &[String]) -> Result<Option<String>, WorktreeErr> {
         let index = Some(checkpoint_index);
-        let head = git(&self.path, &["-c", NO_HOOKS, "rev-parse", "--verify", "-q", "HEAD"]).ok();
+        let head = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", "HEAD"])).ok();
         let head = head.map(String::from_utf8).transpose().map_err(|_| WorktreeErr::DecodeError)?;
         let head = head.as_deref().map(str::trim_end);
         if is_index_missing && let Some(head) = head {
-            git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "read-tree", head], &[], b'\0')?;
+            git_with_stdin(&self.path, index, &without_hooks(no_hooks, &["read-tree", head]), &[], b'\0')?;
         }
-        let flagged_entries = git(&self.path, &["-c", NO_HOOKS, "ls-files", "-v", "-z"])?;
+        let flagged_entries = git(&self.path, &without_hooks(no_hooks, &["ls-files", "-v", "-z"]))?;
         let flagged: Vec<&[u8]> = flagged_entries.split(|b| *b == 0)
             .filter_map(|entry| entry.split_first())
             .filter(|(tag, _)| tag.is_ascii_lowercase() || **tag == b'S')
@@ -427,23 +436,23 @@ impl Worktree {
             .filter(|path| std::fs::symlink_metadata(self.path.join(OsStr::from_bytes(path))).is_ok_and(|m| !m.is_dir()))
             .collect();
         if !flagged.is_empty() {
-            git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "update-index", "--force-remove", "-z", "--stdin"], &flagged, b'\0')?;
+            git_with_stdin(&self.path, index, &without_hooks(no_hooks, &["update-index", "--force-remove", "-z", "--stdin"]), &flagged, b'\0')?;
         }
         if !flagged_files.is_empty() {
-            git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "update-index", "--add", "-z", "--stdin"], &flagged_files, b'\0')?;
+            git_with_stdin(&self.path, index, &without_hooks(no_hooks, &["update-index", "--add", "-z", "--stdin"]), &flagged_files, b'\0')?;
         }
-        let add = if is_index_missing { ["-c", NO_HOOKS, "add", "--ignore-removal", "--sparse", "."].as_slice() } else { ["-c", NO_HOOKS, "add", "-A", "--sparse"].as_slice() };
-        git_with_stdin(&self.path, index, add, &[], b'\0')?;
-        let tree = git_with_stdin(&self.path, index, &["-c", NO_HOOKS, "write-tree"], &[], b'\0')?;
+        let add = if is_index_missing { ["add", "--ignore-removal", "--sparse", "."].as_slice() } else { ["add", "-A", "--sparse"].as_slice() };
+        git_with_stdin(&self.path, index, &without_hooks(no_hooks, add), &[], b'\0')?;
+        let tree = git_with_stdin(&self.path, index, &without_hooks(no_hooks, &["write-tree"]), &[], b'\0')?;
         let tree = String::from_utf8(tree).map_err(|_| WorktreeErr::DecodeError)?;
         let tree = tree.trim_end();
         let head_tree = match head {
-            Some(head) => git(&self.path, &["-c", NO_HOOKS, "rev-parse", &format!("{head}^{{tree}}")])?,
-            None => git(&self.path, &["-c", NO_HOOKS, "hash-object", "-t", "tree", "/dev/null"])?,
+            Some(head) => git(&self.path, &without_hooks(no_hooks, &["rev-parse", &format!("{head}^{{tree}}")]))?,
+            None => git(&self.path, &without_hooks(no_hooks, &["hash-object", "-t", "tree", "/dev/null"]))?,
         };
         if head_tree.trim_ascii_end() == tree.as_bytes() { return Ok(None) }
         let Some(branch) = &self.branch else { return Err(WorktreeErr::DetachedWithChanges(self.path.clone())) };
-        let mut commit_tree = vec!["-c", NO_HOOKS, "commit-tree", tree];
+        let mut commit_tree = without_hooks(no_hooks, &["commit-tree", tree]);
         if let Some(head) = head {
             commit_tree.extend(["-p", head]);
         }
@@ -451,8 +460,8 @@ impl Worktree {
         let commit = git(&self.path, &commit_tree)?;
         let commit = String::from_utf8(commit).map_err(|_| WorktreeErr::DecodeError)?;
         let commit = commit.trim_end();
-        git(&self.path, &["-c", NO_HOOKS, "update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), commit, head.unwrap_or("")])?;
-        let sha = git(&self.path, &["-c", NO_HOOKS, "rev-parse", "--short", commit])?;
+        git(&self.path, &without_hooks(no_hooks, &["update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), commit, head.unwrap_or("")]))?;
+        let sha = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--short", commit]))?;
         let sha = String::from_utf8(sha).map_err(|_| WorktreeErr::DecodeError)?;
         Ok(Some(sha.trim_end().to_owned()))
     }
@@ -682,8 +691,6 @@ const CHECKOUT_ATTRIBUTES: [&str; 6] = ["filter", "ident", "working-tree-encodin
 
 const CLONE_NOFOLLOW: u32 = 0x0001;
 
-const NO_HOOKS: &str = "core.hooksPath=/dev/null";
-
 fn clone_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let src = CString::new(src.as_os_str().as_bytes())?;
     let dst = CString::new(dst.as_os_str().as_bytes())?;
@@ -696,6 +703,10 @@ fn clone_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 fn is_clone_unsupported(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV))
+}
+
+fn without_hooks<'a>(no_hooks: &'a [String], args: &[&'a str]) -> Vec<&'a str> {
+    no_hooks.iter().map(String::as_str).chain(args.iter().copied()).collect()
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeErr> {
@@ -1312,6 +1323,12 @@ mod tests {
             std::fs::write(&script, format!("#!/bin/sh\necho {hook} >> '{}'\nexit 1\n", log.display()))?;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         }
+        let script = repo.with_file_name("config-hook");
+        std::fs::write(&script, format!("#!/bin/sh\necho config >> '{}'\nexit 1\n", log.display()))?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        git(&repo, &["config", "hook.wf.log.command", &script.display().to_string()])?;
+        git(&repo, &["config", "--add", "hook.wf.log.event", "post-index-change"])?;
+        git(&repo, &["config", "--add", "hook.wf.log.event", "reference-transaction"])?;
         std::fs::write(wt.join("a"), "edited")?;
         assert!(close(&repo, &wt, false)?.is_some());
         assert_eq!(git(&repo, &["show", "feat:a"])?, b"edited");
