@@ -46,40 +46,74 @@ struct NestedCheckpointPlan {
 }
 
 impl NestedCheckpointPlan {
-    fn checkpoint_commit(&self, branch: &str) -> Result<Option<String>, WorktreeErr> {
+    fn checkpoint_commit(&self, branch: &str) -> Result<Option<(String, Option<String>)>, WorktreeErr> {
         let commit = match (self.repo.checkpoint(&self.no_hooks)?, &self.head) {
             (Some(checkpoint), _) => checkpoint.commit,
             (None, Some(head)) if !self.is_head_in_matching => head.clone(),
             (None, _) => return Ok(None),
         };
         let existing = git(&self.matching, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok();
-        let existing = existing.map(String::from_utf8).transpose().map_err(|_| WorktreeErr::DecodeError)?;
-        if let Some(existing) = existing.as_deref().map(str::trim_end)
-            && existing != commit
-            && git(&self.repo.path, &without_hooks(&self.no_hooks, &["merge-base", "--is-ancestor", existing, &commit])).is_err()
-        {
+        let existing = existing.map(String::from_utf8).transpose().map_err(|_| WorktreeErr::DecodeError)?.map(|existing| existing.trim_end().to_owned());
+        let existing = match existing {
+            None => return Ok(Some((commit, None))),
+            Some(existing) if existing == commit => return Ok(Some((commit, Some(existing)))),
+            Some(existing) => existing,
+        };
+        let tree_and_parents = |dir: &Path, commit: &str| git(dir, &["log", "-1", "--no-show-signature", "--format=%T %P", commit]);
+        if tree_and_parents(&self.matching, &existing)? == tree_and_parents(&self.repo.path, &commit)? {
+            return Ok(Some((existing.clone(), Some(existing))))
+        }
+        if git(&self.repo.path, &without_hooks(&self.no_hooks, &["merge-base", "--is-ancestor", &existing, &commit])).is_err() {
             return Err(WorktreeErr::CheckpointBranchDiverged { nested: self.repo.path.clone(), matching: self.matching.clone(), branch: branch.to_owned() })
         }
-        Ok(Some(commit))
+        Ok(Some((commit, Some(existing))))
     }
 
-    fn push(&self, commit: &str, branch: &str) -> Result<NestedCheckpoint, WorktreeErr> {
-        let mut receive_pack = b"--receive-pack=git -c core.hooksPath=/dev/null".to_vec();
-        for arg in hook_off_args(&self.matching)? {
-            receive_pack.extend_from_slice(b" '");
-            for byte in arg {
-                if byte == b'\'' { receive_pack.extend_from_slice(b"'\\''") } else { receive_pack.push(byte) }
-            }
-            receive_pack.push(b'\'');
+    fn refuse_unwritable_branch(&self, branch: &str, existing: Option<&str>) -> Result<(), WorktreeErr> {
+        let inner = format!("refs/heads/{branch}/");
+        let components: Vec<&str> = branch.split('/').collect();
+        let folders: Vec<String> = (1..components.len()).map(|count| format!("refs/heads/{}", components[..count].join("/"))).collect();
+        let mut for_each_ref = vec!["for-each-ref", "--format=%(refname)", inner.as_str()];
+        for_each_ref.extend(folders.iter().map(String::as_str));
+        let refs = String::from_utf8(git(&self.matching, &for_each_ref)?).map_err(|_| WorktreeErr::DecodeError)?;
+        if let Some(blocking) = refs.lines().find(|refname| refname.starts_with(&inner) || folders.iter().any(|folder| folder == refname)) {
+            return Err(WorktreeErr::CheckpointBranchBlocked { nested: self.repo.path.clone(), matching: self.matching.clone(), branch: branch.to_owned(), existing: blocking.to_owned() })
         }
-        receive_pack.extend_from_slice(b" receive-pack");
-        let receive_pack = OsString::from_vec(receive_pack);
-        let refspec = format!("{commit}:refs/heads/{branch}");
-        let mut args: Vec<&OsStr> = self.no_hooks.iter().map(OsString::as_os_str).collect();
-        args.extend(["push", "--no-verify", "--no-recurse-submodules", "--no-follow-tags"].map(OsStr::new));
-        args.extend([receive_pack.as_os_str(), self.matching.as_os_str(), OsStr::new(&refspec)]);
-        git(&self.repo.path, &args)?;
-        Ok(NestedCheckpoint { path: self.relative.clone(), sha: short_sha(&self.repo.path, &self.no_hooks, commit)?, branch: branch.to_owned() })
+        if let Some(worktree) = Worktree::list(Some(&self.matching))?.into_iter().find(|wt| wt.branch.as_deref() == Some(branch)) {
+            return Err(WorktreeErr::CheckpointBranchCheckedOut { nested: self.repo.path.clone(), worktree: worktree.path, branch: branch.to_owned() })
+        }
+        let matching_no_hooks = no_hooks(&self.matching)?;
+        let verify = match existing {
+            Some(existing) => format!("verify refs/heads/{branch} {existing}"),
+            None => format!("verify refs/heads/{branch}"),
+        };
+        let transaction = [b"start".as_slice(), verify.as_bytes(), b"prepare", b"abort"];
+        git_with_stdin(&self.matching, None, &without_hooks(&matching_no_hooks, &["update-ref", "--stdin"]), &transaction, b'\n').map_err(|e| match e {
+            WorktreeErr::GitFailed(reason) => WorktreeErr::CheckpointBranchUnwritable { nested: self.repo.path.clone(), matching: self.matching.clone(), branch: branch.to_owned(), reason },
+            e => e,
+        })?;
+        Ok(())
+    }
+
+    fn push(&self, commit: &str, existing: Option<&str>, branch: &str) -> Result<NestedCheckpoint, WorktreeErr> {
+        if existing != Some(commit) {
+            let mut receive_pack = b"--receive-pack=git -c core.hooksPath=/dev/null".to_vec();
+            for arg in hook_off_args(&self.matching)? {
+                receive_pack.extend_from_slice(b" '");
+                for byte in arg {
+                    if byte == b'\'' { receive_pack.extend_from_slice(b"'\\''") } else { receive_pack.push(byte) }
+                }
+                receive_pack.push(b'\'');
+            }
+            receive_pack.extend_from_slice(b" receive-pack");
+            let receive_pack = OsString::from_vec(receive_pack);
+            let refspec = format!("{commit}:refs/heads/{branch}");
+            let mut args: Vec<&OsStr> = self.no_hooks.iter().map(OsString::as_os_str).collect();
+            args.extend(["push", "--no-verify", "--no-recurse-submodules", "--no-follow-tags"].map(OsStr::new));
+            args.extend([receive_pack.as_os_str(), self.matching.as_os_str(), OsStr::new(&refspec)]);
+            git(&self.repo.path, &args)?;
+        }
+        Ok(NestedCheckpoint { path: self.relative.clone(), sha: short_sha(&self.matching, &[], commit)?, branch: branch.to_owned() })
     }
 }
 
@@ -404,17 +438,20 @@ impl Worktree {
         if !repositories.is_empty() && git(&self.path, &["check-ref-format", &format!("refs/heads/{checkpoint_branch}")]).is_err() {
             return Err(WorktreeErr::CheckpointBranchInvalid { path: self.path.clone(), branch: checkpoint_branch })
         }
-        let plans = repositories.iter().rev().map(|dir| self.plan_nested_checkpoint(main, dir, &checkpoint_branch)).collect::<Result<Vec<_>, _>>()?;
+        let plans = repositories.iter().rev().map(|dir| self.plan_nested_checkpoint(main, dir)).collect::<Result<Vec<_>, _>>()?;
         let mut pushes = Vec::new();
         for plan in plans {
-            if let Some(commit) = plan.checkpoint_commit(&checkpoint_branch)? { pushes.push((plan, commit)) }
+            if let Some((commit, existing)) = plan.checkpoint_commit(&checkpoint_branch)? { pushes.push((plan, commit, existing)) }
+        }
+        for (plan, commit, existing) in &pushes {
+            if existing.as_ref() != Some(commit) { plan.refuse_unwritable_branch(&checkpoint_branch, existing.as_deref())? }
         }
         let checkpoint = match (self.checkpoint(&no_hooks)?, &self.branch) {
             (None, _) => None,
             (Some(_), None) => return Err(WorktreeErr::DetachedWithChanges(self.path.clone())),
             (Some(checkpoint), Some(branch)) => Some((checkpoint, branch)),
         };
-        let nested_checkpoints = pushes.iter().map(|(plan, commit)| plan.push(commit, &checkpoint_branch)).collect::<Result<Vec<_>, _>>()?;
+        let nested_checkpoints = pushes.iter().map(|(plan, commit, existing)| plan.push(commit, existing.as_deref(), &checkpoint_branch)).collect::<Result<Vec<_>, _>>()?;
         let checkpoint = checkpoint.map(|(checkpoint, branch)| {
             git(&self.path, &without_hooks(&no_hooks, &["update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), &checkpoint.commit, checkpoint.head.as_deref().unwrap_or("")]))?;
             short_sha(&self.path, &no_hooks, &checkpoint.commit)
@@ -426,10 +463,10 @@ impl Worktree {
         Ok(Closed { checkpoint, nested_checkpoints })
     }
 
-    fn plan_nested_checkpoint(&self, main: &Worktree, dir: &Path, branch: &str) -> Result<NestedCheckpointPlan, WorktreeErr> {
+    fn plan_nested_checkpoint(&self, main: &Worktree, dir: &Path) -> Result<NestedCheckpointPlan, WorktreeErr> {
         let relative = dir.strip_prefix(&self.path).map_err(|_| WorktreeErr::InvalidPath)?.to_path_buf();
         let matching = main.path.join(&relative);
-        if !is_toplevel(dir) {
+        if !is_toplevel(dir) || is_linked_worktree(dir)? {
             return Err(WorktreeErr::NestedRepository { path: self.path.clone(), nested: dir.to_path_buf() })
         }
         let no_hooks = no_hooks(dir)?;
@@ -450,15 +487,6 @@ impl Worktree {
             return Err(WorktreeErr::IndexLocked(dir.to_path_buf()))
         }
         repo.refuse_operation_in_progress()?;
-        let inner = format!("refs/heads/{branch}/");
-        let components: Vec<&str> = branch.split('/').collect();
-        let folders: Vec<String> = (1..components.len()).map(|count| format!("refs/heads/{}", components[..count].join("/"))).collect();
-        let mut for_each_ref = vec!["for-each-ref", "--format=%(refname)", inner.as_str()];
-        for_each_ref.extend(folders.iter().map(String::as_str));
-        let existing = String::from_utf8(git(&matching, &for_each_ref)?).map_err(|_| WorktreeErr::DecodeError)?;
-        if let Some(existing) = existing.lines().find(|refname| refname.starts_with(&inner) || folders.iter().any(|folder| folder == refname)) {
-            return Err(WorktreeErr::CheckpointBranchBlocked { nested: dir.to_path_buf(), matching, branch: branch.to_owned(), existing: existing.to_owned() })
-        }
         let head_ref = git(dir, &without_hooks(&no_hooks, &["symbolic-ref", "-q", "HEAD"])).ok();
         let head_ref = head_ref.as_deref().map(<[u8]>::trim_ascii_end);
         let refs = git(dir, &without_hooks(&no_hooks, &["for-each-ref", "--format=%(objectname) %(refname)"]))?;
@@ -839,6 +867,14 @@ fn is_ignored_by_containing_repository(dir: &Path) -> bool {
     git(parent, &[OsStr::new("check-ignore"), OsStr::new("-q"), OsStr::new("--"), name]).is_ok()
 }
 
+fn is_linked_worktree(dir: &Path) -> Result<bool, WorktreeErr> {
+    let out = git(dir, &["rev-parse", "--absolute-git-dir", "--git-common-dir"])?;
+    let mut lines = out.split(|b| *b == b'\n');
+    let (Some(git_dir), Some(common_dir)) = (lines.next(), lines.next()) else { return Err(WorktreeErr::DecodeError) };
+    let canonical = |path: PathBuf| path.canonicalize().map_err(|e| WorktreeErr::Unreadable { path, source: e });
+    Ok(canonical(PathBuf::from(OsStr::from_bytes(git_dir)))? != canonical(dir.join(OsStr::from_bytes(common_dir)))?)
+}
+
 fn common_dir_identity(dir: &Path) -> Option<(u64, u64)> {
     let common_dir = git(dir, &["rev-parse", "--git-common-dir"]).ok()?;
     let m = std::fs::metadata(dir.join(OsStr::from_bytes(common_dir.trim_ascii_end()))).ok()?;
@@ -1091,6 +1127,12 @@ pub enum WorktreeErr {
     #[error("{} has {existing}, so it cannot also have branch {branch} for the checkpoint of {}; rename or delete {existing}, or use --force to discard the changes in {}", matching.display(), nested.display(), nested.display())]
     CheckpointBranchBlocked { nested: PathBuf, matching: PathBuf, branch: String, existing: String },
 
+    #[error("{} has branch {branch} checked out, so the checkpoint of {} cannot move it; switch that checkout to another branch, or use --force to discard the changes in {}", worktree.display(), nested.display(), nested.display())]
+    CheckpointBranchCheckedOut { nested: PathBuf, worktree: PathBuf, branch: String },
+
+    #[error("{} cannot take branch {branch} for the checkpoint of {}: {reason}; rename or delete the branch in the way, or use --force to discard the changes in {}", matching.display(), nested.display(), nested.display())]
+    CheckpointBranchUnwritable { nested: PathBuf, matching: PathBuf, branch: String, reason: String },
+
     #[error("{} contains the worktree {}; close that one first", path.display(), inner.display())]
     ContainsWorktree { path: PathBuf, inner: PathBuf },
 
@@ -1140,7 +1182,9 @@ impl WorktreeErr {
             | Self::NestedReferenceMissing { .. }
             | Self::CheckpointBranchDiverged { .. }
             | Self::CheckpointBranchInvalid { .. }
-            | Self::CheckpointBranchBlocked { .. })
+            | Self::CheckpointBranchBlocked { .. }
+            | Self::CheckpointBranchCheckedOut { .. }
+            | Self::CheckpointBranchUnwritable { .. })
     }
 }
 
@@ -1844,6 +1888,97 @@ mod tests {
         assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"c\n");
         assert_eq!(std::fs::read(wt.join(&relative).join("n"))?, b"edited");
         assert_eq!(std::fs::read(wt.join("a"))?, b"edited");
+        Ok(remove_temp(&repo)?)
+    }
+
+    fn second_nested_copy(repo: &Path, main_copy: &Path, wt: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        let main_other = repo.join("vendor/y");
+        git(repo, &["clone", "-q", &main_copy.display().to_string(), &main_other.display().to_string()])?;
+        let other = wt.join("vendor/y");
+        git(repo, &["clone", "-q", &main_other.display().to_string(), &other.display().to_string()])?;
+        Ok((main_other, other))
+    }
+
+    fn all_refs(repos: &[&Path]) -> Result<Vec<Vec<u8>>, WorktreeErr> {
+        repos.iter().map(|repo| git(repo, &["for-each-ref"])).collect()
+    }
+
+    #[test]
+    fn close_refuses_checkpoint_branch_checked_out_in_main_checkout_copy_before_any_push() -> TestResult {
+        let (repo, main_copy, wt, relative) = nested_copy_worktree("close-nested-checked-out")?;
+        let (main_other, other) = second_nested_copy(&repo, &main_copy, &wt)?;
+        let checkout = repo.with_file_name("checkout");
+        git(&main_copy, &["worktree", "add", "-q", "-b", "wf/checkpoint/feat", &checkout.display().to_string()])?;
+        std::fs::write(wt.join(&relative).join("n"), "edited")?;
+        std::fs::write(other.join("n"), "edited")?;
+        std::fs::write(wt.join("a"), "edited")?;
+        let refs = all_refs(&[&repo, &main_copy, &main_other])?;
+        let closed = close(&repo, &wt, false);
+        assert_eq!(all_refs(&[&repo, &main_copy, &main_other])?, refs);
+        assert!(matches!(closed, Err(WorktreeErr::CheckpointBranchCheckedOut { worktree, .. }) if worktree == checkout));
+        assert_eq!(std::fs::read(other.join("n"))?, b"edited");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_checkpoint_branch_blocked_by_other_case_branch_before_any_push() -> TestResult {
+        let (repo, main_copy, wt, relative) = nested_copy_worktree("close-nested-other-case")?;
+        let (main_other, other) = second_nested_copy(&repo, &main_copy, &wt)?;
+        git(&main_copy, &["branch", "Wf"])?;
+        std::fs::write(wt.join(&relative).join("n"), "edited")?;
+        std::fs::write(other.join("n"), "edited")?;
+        std::fs::write(wt.join("a"), "edited")?;
+        let refs = all_refs(&[&repo, &main_copy, &main_other])?;
+        let closed = close(&repo, &wt, false);
+        if main_copy.join(".GIT").exists() {
+            assert_eq!(all_refs(&[&repo, &main_copy, &main_other])?, refs);
+            assert!(matches!(closed, Err(WorktreeErr::CheckpointBranchUnwritable { matching, .. }) if matching == main_copy));
+            assert_eq!(std::fs::read(other.join("n"))?, b"edited");
+        } else {
+            closed?;
+            assert_eq!(git(&main_copy, &["show", "wf/checkpoint/feat:n"])?, b"edited");
+        }
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_reuses_earlier_nested_checkpoint_with_same_tree_and_parents() -> TestResult {
+        let (repo, main_copy, wt, relative) = nested_copy_worktree("close-nested-retry")?;
+        let copy = wt.join(&relative);
+        std::fs::write(copy.join("n"), "edited")?;
+        git(&copy, &["add", "n"])?;
+        let tree = String::from_utf8(git(&copy, &["write-tree"])?)?;
+        let earlier = String::from_utf8(git(&copy, &["-c", "user.name=a", "-c", "user.email=a@b", "commit-tree", tree.trim_end(), "-p", "HEAD", "-m", "earlier"])?)?;
+        let earlier = earlier.trim_end();
+        git(&copy, &["push", "-q", &main_copy.display().to_string(), &format!("{earlier}:refs/heads/wf/checkpoint/feat")])?;
+        let wts = Worktree::list(Some(&repo))?;
+        let closed = Worktree::find(&wts, "feat").ok_or("no feat worktree")?.close(&wts, false)?;
+        assert_eq!(git(&main_copy, &["rev-parse", "wf/checkpoint/feat"])?, format!("{earlier}\n").into_bytes());
+        assert_eq!(closed.nested_checkpoints.iter().map(|n| format!("{}\n", n.sha).into_bytes()).collect::<Vec<_>>(), vec![git(&main_copy, &["rev-parse", "--short", earlier])?]);
+        assert!(!wt.exists());
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_skips_blocked_checkpoint_branch_of_clean_nested_repository() -> TestResult {
+        let (repo, main_copy, wt, _) = nested_copy_worktree("close-nested-clean-blocked")?;
+        git(&main_copy, &["branch", "wf/checkpoint/feat/old"])?;
+        let refs = all_refs(&[&repo, &main_copy])?;
+        assert_eq!(close(&repo, &wt, false)?, None);
+        assert!(!wt.exists());
+        assert_eq!(all_refs(&[&repo, &main_copy])?, refs);
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_nested_linked_worktree_of_main_checkout_copy() -> TestResult {
+        let (repo, main_copy, wt, relative) = nested_copy_worktree("close-nested-linked")?;
+        let nested = wt.join(&relative);
+        std::fs::remove_dir_all(&nested)?;
+        git(&main_copy, &["worktree", "add", "-q", "-b", "side", &nested.display().to_string()])?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NestedRepository { nested: refused, .. }) if refused == nested));
+        assert!(wt.exists());
+        assert_eq!(Worktree::list(Some(&main_copy))?.len(), 2);
         Ok(remove_temp(&repo)?)
     }
 
