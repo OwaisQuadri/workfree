@@ -187,7 +187,7 @@ fn main() -> ExitCode {
                         None => target.path.file_name().unwrap_or(target.path.as_os_str()).to_string_lossy().into_owned(),
                     };
                     let return_dir = cwd.starts_with(&target.path).then(|| main.path.clone());
-                    let checkpoint = target.close(main, *is_forced)?;
+                    let checkpoint = target.close(&wts, *is_forced)?;
                     Ok((name, checkpoint, return_dir))
                 });
             match closed {

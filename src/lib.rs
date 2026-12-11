@@ -299,9 +299,13 @@ impl Worktree {
         }
     }
 
-    pub fn close(&self, main: &Worktree, is_forced: bool) -> Result<Option<String>, WorktreeErr> {
+    pub fn close(&self, worktrees: &[Worktree], is_forced: bool) -> Result<Option<String>, WorktreeErr> {
         if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
         if self.is_locked { return Err(WorktreeErr::Locked(self.path.clone())) }
+        let main = worktrees.iter().find(|wt| wt.is_main).ok_or(WorktreeErr::NotGitRepo)?;
+        if let Some(inner) = worktrees.iter().find(|wt| wt.path != self.path && wt.path.starts_with(&self.path)) {
+            return Err(WorktreeErr::ContainsWorktree { path: self.path.clone(), inner: inner.path.clone() })
+        }
         if std::fs::symlink_metadata(self.path.join(git_path(&self.path, "index.lock")?)).is_ok() {
             return Err(WorktreeErr::IndexLocked(self.path.clone()))
         }
@@ -775,6 +779,9 @@ pub enum WorktreeErr {
     #[error("{} contains the git repository {}; its own commits and changes would be lost, use --force to discard them", path.display(), nested.display())]
     NestedRepository { path: PathBuf, nested: PathBuf },
 
+    #[error("{} contains the worktree {}; close that one first", path.display(), inner.display())]
+    ContainsWorktree { path: PathBuf, inner: PathBuf },
+
     #[error("could not remove {}: {source}", path.display())]
     RemoveFailed {
         path: PathBuf,
@@ -1119,9 +1126,7 @@ mod tests {
         std::fs::write(wt.path.join("a"), "edited")?;
         std::fs::write(wt.path.join("new"), "untracked")?;
         std::fs::write(wt.path.join("build.log"), "ignored")?;
-        let wts = Worktree::list(Some(&repo))?;
-        let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
-        let checkpoint = wt.close(main, false)?;
+        let checkpoint = wt.close(&Worktree::list(Some(&repo))?, false)?;
         assert!(checkpoint.is_some());
         assert!(!wt.path.exists());
         assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"wf: checkpoint\n");
@@ -1145,9 +1150,24 @@ mod tests {
 
     fn close(repo: &Path, path: &Path, is_forced: bool) -> Result<Option<String>, WorktreeErr> {
         let wts = Worktree::list(Some(repo))?;
-        let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
         let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
-        wt.close(main, is_forced)
+        wt.close(&wts, is_forced)
+    }
+
+    #[test]
+    fn close_refuses_worktree_containing_ignored_worktree() -> TestResult {
+        let (repo, wt) = feat_worktree("close-contains-worktree")?;
+        std::fs::write(repo.join(".git/info/exclude"), ".wt/\n")?;
+        let inner = wt.join(".wt/inner");
+        git(&repo, &["worktree", "add", "-q", "-b", "inner", &inner.to_string_lossy()])?;
+        std::fs::write(inner.join("a"), "inner work")?;
+        let tip = git(&repo, &["rev-parse", "feat"])?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::ContainsWorktree { .. })));
+        assert!(matches!(close(&repo, &wt, true), Err(WorktreeErr::ContainsWorktree { .. })));
+        assert!(wt.exists());
+        assert_eq!(std::fs::read(inner.join("a"))?, b"inner work");
+        assert_eq!(git(&repo, &["rev-parse", "feat"])?, tip);
+        Ok(remove_temp(&repo)?)
     }
 
     #[test]
