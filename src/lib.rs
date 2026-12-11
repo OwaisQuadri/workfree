@@ -333,6 +333,20 @@ impl Worktree {
         let device = std::fs::metadata(&self.path).map_err(|e| WorktreeErr::Unreadable { path: self.path.clone(), source: e })?.dev();
         let mut found = Vec::new();
         find_git_entries(&self.path, device, true, &mut found)?;
+        let is_index_missing = std::fs::symlink_metadata(self.path.join(git_path(&self.path, "index")?)).is_err();
+        let entries = if !is_index_missing {
+            git(&self.path, &["ls-files", "-s", "-z"])?
+        } else if git(&self.path, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
+            git(&self.path, &["ls-tree", "-r", "-z", "HEAD"])?
+        } else {
+            Vec::new()
+        };
+        for (_, gitlink) in index_entries(&entries).filter(|(meta, _)| meta.starts_with(b"160000 ")) {
+            let dir = self.path.join(OsStr::from_bytes(gitlink));
+            if found.contains(&dir) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) { continue }
+            let mut contents = std::fs::read_dir(&dir).map_err(|e| WorktreeErr::Unreadable { path: dir.clone(), source: e })?;
+            if contents.next().is_some() { found.push(dir) }
+        }
         let modules = self.path.join(git_path(&self.path, "modules")?);
         if std::fs::symlink_metadata(&modules).is_ok() { found.push(modules) }
         Ok(found)
@@ -1025,6 +1039,41 @@ mod tests {
         let (wt, _) = Worktree::create(&repo, Some("f3"))?;
         assert_eq!(std::fs::read_dir(wt.path.join("sm"))?.count(), 0);
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    fn uninitialized_submodule_worktree(name: &str) -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn std::error::Error>> {
+        let sub = temp_repo(&format!("{name}-sub"))?;
+        std::fs::write(sub.join("s"), "s")?;
+        git(&sub, &["add", "s"])?;
+        commit(&sub)?;
+        let repo = temp_repo(name)?;
+        git(&repo, &["config", "user.name", "a"])?;
+        git(&repo, &["config", "user.email", "a@b"])?;
+        git(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.to_string_lossy(), "sm"])?;
+        commit(&repo)?;
+        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        Ok((sub, repo, wt.path))
+    }
+
+    #[test]
+    fn close_refuses_file_in_uninitialized_submodule_folder() -> TestResult {
+        let (sub, repo, wt) = uninitialized_submodule_worktree("close-uninitialized-submodule-file")?;
+        std::fs::write(wt.join("sm/notes.txt"), "important")?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NestedRepository { nested, .. }) if nested == wt.join("sm")));
+        assert_eq!(std::fs::read(wt.join("sm/notes.txt"))?, b"important");
+        close(&repo, &wt, true)?;
+        assert!(!wt.exists());
+        remove_temp(&sub)?;
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_ignores_empty_uninitialized_submodule_folder() -> TestResult {
+        let (sub, repo, wt) = uninitialized_submodule_worktree("close-uninitialized-submodule-empty")?;
+        close(&repo, &wt, false)?;
+        assert!(!wt.exists());
         remove_temp(&sub)?;
         Ok(remove_temp(&repo)?)
     }
