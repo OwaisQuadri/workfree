@@ -389,15 +389,13 @@ impl Worktree {
                 return Err(WorktreeErr::OperationInProgress { path: self.path.clone(), operation })
             }
         }
-        let hook_keys = match git(&self.path, &["config", "-z", "--name-only", "--get-regexp", r"^hook\."]) {
-            Ok(keys) => keys,
-            Err(WorktreeErr::GitFailed(message)) if message.is_empty() => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let config_keys = git(&self.path, &["config", "-z", "--list", "--name-only"])?;
+        let hook_names: HashSet<&[u8]> = config_keys.split(|b| *b == 0)
+            .filter_map(|key| key.strip_prefix(b"hook."))
+            .map(|rest| rest.iter().rposition(|b| *b == b'.').map_or(b"".as_slice(), |dot| &rest[..dot]))
+            .collect();
         let mut no_hooks: Vec<OsString> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"].map(OsString::from).to_vec();
-        for name in hook_keys.split(|b| *b == 0).filter_map(|key| key.strip_prefix(b"hook.")?.strip_suffix(b".command")) {
-            no_hooks.push(OsString::from_vec([b"--config-env=hook.", name, b".enabled=WF_HOOK_OFF"].concat()));
-        }
+        no_hooks.extend(hook_names.into_iter().map(|name| OsString::from_vec([b"--config-env=hook.", name, b".enabled=WF_HOOK_OFF"].concat())));
         if self.branch.is_none() && git(&self.path, &without_hooks(&no_hooks, &["for-each-ref", "--contains", "HEAD"]))?.is_empty() {
             return Err(WorktreeErr::DetachedUnreachable(self.path.clone()))
         }
@@ -710,7 +708,7 @@ fn without_hooks<'a>(no_hooks: &'a [OsString], args: &[&'a str]) -> Vec<&'a OsSt
 }
 
 fn git(dir: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>, WorktreeErr> {
-    let out = Command::new("git").current_dir(dir).env("WF_HOOK_OFF", "false").args(args).output().map_err(|_| WorktreeErr::GitError)?;
+    let out = Command::new("git").current_dir(dir).env("WF_HOOK_OFF", "false").env_remove("GIT_CONFIG").args(args).output().map_err(|_| WorktreeErr::GitError)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -722,7 +720,7 @@ fn git(dir: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>, WorktreeErr> {
 
 fn git_with_stdin(dir: &Path, index: Option<&Path>, args: &[impl AsRef<OsStr>], paths: &[&[u8]], separator: u8) -> Result<Vec<u8>, WorktreeErr> {
     let mut cmd = Command::new("git");
-    cmd.env("WF_HOOK_OFF", "false");
+    cmd.env("WF_HOOK_OFF", "false").env_remove("GIT_CONFIG");
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
@@ -1331,10 +1329,9 @@ mod tests {
         git(&repo, &["config", "--add", "hook.wf.log.event", "post-index-change"])?;
         git(&repo, &["config", "--add", "hook.wf.log.event", "reference-transaction"])?;
         let mut config = std::fs::read(repo.join(".git/config"))?;
-        for name in [b"a=b".as_slice(), b"n\xff"] {
-            config.extend_from_slice(b"[hook \"");
-            config.extend_from_slice(name);
-            config.extend_from_slice(format!("\"]\n\tcommand = \"{}\"\n\tevent = post-index-change\n\tevent = reference-transaction\n", script.display()).as_bytes());
+        for section in [b"[hook \"a=b\"]".as_slice(), b"[hook \"n\xff\"]", b"[hook]"] {
+            config.extend_from_slice(section);
+            config.extend_from_slice(format!("\n\tcommand = \"{}\"\n\tevent = post-index-change\n\tevent = reference-transaction\n", script.display()).as_bytes());
         }
         std::fs::write(repo.join(".git/config"), config)?;
         std::fs::write(wt.join("a"), "edited")?;
