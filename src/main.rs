@@ -150,7 +150,7 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::New { name, is_opening: _ } => {
+        Command::New { name, is_opening } => {
             let created = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| Worktree::create(&cwd, name.as_deref()));
@@ -159,7 +159,11 @@ fn main() -> ExitCode {
                     if !is_cloned {
                         eprintln!("wf: warning: this disk cannot make copy-on-write clones; the new worktree uses full disk space");
                     }
-                    println!("{}", format_path(&wt.path));
+                    if *is_opening {
+                        println!("{}", wt.path.display());
+                    } else {
+                        println!("{}", format_path(&wt.path));
+                    }
                 }
                 Err(e) => {
                     eprintln!("wf: {e}");
@@ -172,8 +176,24 @@ fn main() -> ExitCode {
 
         }
 
-        Command::Open { id: _ } => {
+        Command::Open { id } => {
+            let found = std::env::current_dir()
+                .map_err(|_| WorktreeErr::InvalidPath)
+                .and_then(|cwd| Worktree::list(Some(&cwd)))
+                .and_then(|wts| Worktree::find(&wts, id)
+                    .map(|wt| wt.path.clone())
+                    .ok_or_else(|| WorktreeErr::NoWorktreeMatch(id.clone())));
+            match found {
+                Ok(path) => println!("{}", path.display()),
+                Err(e) => {
+                    eprintln!("wf: {e}");
+                    code = ExitCode::FAILURE;
+                }
+            }
+        }
 
+        Command::Init { shell: Shell::Zsh } => {
+            print!("{}", include_str!("init.zsh"));
         }
 
         Command::Watch { command } => {

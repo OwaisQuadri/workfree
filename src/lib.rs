@@ -179,6 +179,12 @@ impl Worktree {
             .max_by_key(|wt| wt.path.as_os_str().len())
     }
 
+    pub fn find<'a>(wts: &'a [Worktree], id: &str) -> Option<&'a Worktree> {
+        let existing = || wts.iter().filter(|wt| wt.path.is_dir());
+        existing().find(|wt| wt.branch.as_deref() == Some(id))
+            .or_else(|| existing().find(|wt| wt.path.file_name().is_some_and(|name| name == id)))
+    }
+
     pub fn create(dir: &Path, name: Option<&str>) -> Result<(Worktree, bool), WorktreeErr> {
         let wts = Worktree::list(Some(dir))?;
         let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
@@ -608,6 +614,9 @@ pub enum WorktreeErr {
     #[error("the path is not a valid directory")]
     InvalidPath,
 
+    #[error("no worktree matches {0}")]
+    NoWorktreeMatch(String),
+
     #[error("could not copy {}: {source}", path.display())]
     CopyFailed {
         path: PathBuf,
@@ -757,6 +766,23 @@ mod tests {
 
     fn remove_temp(repo: &Path) -> std::io::Result<()> {
         repo.parent().map_or(Ok(()), std::fs::remove_dir_all)
+    }
+
+    #[test]
+    fn find_does_not_pick_folder_named_like_another_worktrees_branch() -> TestResult {
+        let root = std::env::temp_dir().join(format!("wf-test-find-{}", std::process::id()));
+        let folder_named_feat = root.join("feat");
+        let branch_feat = root.join("other");
+        create_dir_all(&folder_named_feat)?;
+        create_dir_all(&branch_feat)?;
+        let wts = [
+            Worktree { path: folder_named_feat, branch: Some("main".to_owned()), is_main: true },
+            Worktree { path: branch_feat.clone(), branch: Some("feat".to_owned()), is_main: false },
+        ];
+        let found = Worktree::find(&wts, "feat").map(|wt| wt.path.clone());
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(found, Some(branch_feat));
+        Ok(())
     }
 
     #[test]
