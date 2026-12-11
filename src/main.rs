@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use objc2_core_services::FSEventsGetCurrentEventId;
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ Worktree, WorktreeErr, WorktreeStorage, WorktreeStorageCacheEntry, is_valid, load_cache, save, volume_uuid };
+use workfree_rust::{ Worktree, WorktreeErr, WorktreeStorage, WorktreeStorageCacheEntry, is_force_warning_on, is_valid, load_cache, save, volume_uuid };
 
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -173,11 +173,13 @@ fn main() -> ExitCode {
         }
 
         Command::Close { id, is_forced } => {
+            let mut main_path = None;
             let closed = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| {
                     let wts = Worktree::list(Some(&cwd))?;
                     let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
+                    main_path = Some(main.path.clone());
                     let target = match id {
                         Some(id) => Worktree::find(&wts, id).ok_or_else(|| WorktreeErr::NoWorktreeMatch(id.clone()))?,
                         None => Worktree::containing(&wts, &cwd).ok_or(WorktreeErr::NotGitRepo)?,
@@ -202,6 +204,9 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("wf: {e}");
+                    if e.is_force_hint() && main_path.as_deref().is_some_and(is_force_warning_on) {
+                        eprintln!("wf: --force skips the checkpoint: uncommitted work is deleted.");
+                    }
                     code = ExitCode::FAILURE;
                 }
             }

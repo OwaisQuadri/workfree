@@ -1078,6 +1078,23 @@ pub enum WorktreeErr {
     },
 }
 
+impl WorktreeErr {
+    pub fn is_force_hint(&self) -> bool {
+        matches!(self,
+            Self::DetachedWithChanges(_)
+            | Self::OperationInProgress { .. }
+            | Self::DetachedUnreachable(_)
+            | Self::NestedRepository { .. }
+            | Self::NoMatchingRepository { .. }
+            | Self::NestedBranchMissing { .. }
+            | Self::CheckpointBranchDiverged { .. })
+    }
+}
+
+pub fn is_force_warning_on(main: &Path) -> bool {
+    git(main, &["config", "--type=bool", "--get", "wf.forceWarning"]).map_or(true, |out| out.trim_ascii_end() != b"false")
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct WorktreeStorageCacheEntry {
     pub cached_at: SystemTime,

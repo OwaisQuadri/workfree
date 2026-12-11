@@ -45,3 +45,28 @@ fn close_ignores_git_config_env_when_turning_off_hooks() -> TestResult {
     assert_eq!(shown?, b"edited");
     Ok(())
 }
+
+#[test]
+fn close_refusal_that_suggests_force_warns_force_skips_checkpoint_unless_turned_off() -> TestResult {
+    let root = std::env::temp_dir().join(format!("wf-test-close-force-warning-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("repo"))?;
+    let root = root.canonicalize()?;
+    let repo = root.join("repo");
+    git(&repo, &["init", "-q"])?;
+    git(&repo, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "c"])?;
+    let wt = root.join("feat");
+    git(&repo, &["worktree", "add", "-q", "-b", "feat", &wt.display().to_string()])?;
+    let rebase = git(&wt, &["rev-parse", "--git-path", "rebase-merge"])?;
+    std::fs::create_dir_all(wt.join(String::from_utf8(rebase)?.trim_end()))?;
+    let warning = "wf: --force skips the checkpoint: uncommitted work is deleted.";
+    let shown = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&repo).args(["close", "feat"]).output()?;
+    git(&repo, &["config", "wf.forceWarning", "false"])?;
+    let hidden = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&repo).args(["close", "feat"]).output()?;
+    std::fs::remove_dir_all(&root)?;
+    let shown = String::from_utf8(shown.stderr)?;
+    let hidden = String::from_utf8(hidden.stderr)?;
+    assert!(shown.contains("--force to discard") && shown.lines().any(|line| line == warning), "{shown}");
+    assert!(hidden.contains("--force to discard") && !hidden.contains(warning), "{hidden}");
+    Ok(())
+}
