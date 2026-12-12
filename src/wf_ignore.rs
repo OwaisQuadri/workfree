@@ -5,7 +5,8 @@ use thiserror::Error;
 
 use crate::{Worktree, WorktreeErr, git};
 
-const HEADER: &str = "# wf: folders not copied into new worktrees. Edit freely; an empty file copies everything.\n# If you delete this file, the next wf new writes it again.\n";
+const HEADER: &str = "# wf: paths not copied into new worktrees. Edit freely; an empty file copies everything.\n# If you delete this file, the next wf new writes it again.\n";
+const TEMP_NAME_ATTEMPTS: u32 = 16;
 
 pub(crate) struct WfIgnore {
     pub(crate) matcher: Gitignore,
@@ -107,20 +108,36 @@ impl Worktree {
         if is_present("Cargo.toml") {
             let grep = Command::new("git")
                 .current_dir(&self.path)
-                .args(["grep", "-q", "-F", "-e", "env!(\"CARGO_BIN_EXE_", "-e", "env!(\"CARGO_MANIFEST_DIR\")", "--", "*.rs"])
+                .args(["grep", "-h", "-F", "-e", "env!(\"CARGO_BIN_EXE_", "-e", "env!(\"CARGO_MANIFEST_DIR\")", "--", "*.rs"])
                 .output()?;
             match grep.status.code() {
-                Some(0) => content.push_str("\n# Rust: the build bakes in the main checkout's path through env!\n/target/\n"),
-                Some(1) => {}
+                Some(0 | 1) => {
+                    if grep.stdout.split(|byte| *byte == b'\n').any(|line| !line.is_empty() && !line.trim_ascii_start().starts_with(b"//")) {
+                        content.push_str("\n# Rust: the build bakes in the main checkout's path through env!\n/target/\n");
+                    }
+                }
                 _ => return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&grep.stderr).trim().to_owned()).into()),
             }
         }
         if content.len() == HEADER.len() { return Ok(false) }
-        let temp = self.path.join(format!(".wf-ignore.{}.tmp", std::process::id()));
-        let written = std::fs::File::create_new(&temp)
-            .and_then(|mut file| file.write_all(content.as_bytes()))
-            .and_then(|()| std::fs::hard_link(&temp, &target));
-        let _ = std::fs::remove_file(&temp);
+        let pid = std::process::id();
+        let temp_names = std::iter::once(format!(".wf-ignore.{pid}.tmp")).chain((1..TEMP_NAME_ATTEMPTS).map(|attempt| format!(".wf-ignore.{pid}.{attempt}.tmp")));
+        let mut written = Err(std::io::Error::from(ErrorKind::AlreadyExists));
+        for temp_name in temp_names {
+            let temp = self.path.join(temp_name);
+            let mut file = match std::fs::File::create_new(&temp) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    written = Err(e);
+                    break
+                }
+            };
+            written = file.write_all(content.as_bytes()).and_then(|()| std::fs::hard_link(&temp, &target));
+            drop(file);
+            let _ = std::fs::remove_file(&temp);
+            break
+        }
         match written {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists && std::fs::symlink_metadata(&target).is_ok() => Ok(false),

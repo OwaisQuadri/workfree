@@ -58,7 +58,7 @@ fn wf_new_writes_only_sections_whose_marker_exists_and_uses_them() -> TestResult
     std::fs::remove_dir_all(&root)?;
     let written = written?;
     assert!(wrote(&out), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(written.starts_with("# wf: folders not copied into new worktrees. Edit freely; an empty file copies everything.\n"), "{written}");
+    assert!(written.starts_with("# wf: paths not copied into new worktrees. Edit freely; an empty file copies everything.\n"), "{written}");
     let patterns: Vec<&str> = written.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
     assert_eq!(patterns, [".venv/", "venv/", "CMakeCache.txt", "CMakeFiles/"]);
     assert!(!is_venv_copied);
@@ -128,7 +128,7 @@ fn wf_new_finds_flutter_marker_in_subfolder() -> TestResult {
 
 #[test]
 fn wf_new_writes_rust_rule_only_when_tracked_source_compiles_in_its_path() -> TestResult {
-    let (root, repo) = repo("rust", &[("Cargo.toml", ""), ("src/main.rs", "fn main() {}")])?;
+    let (root, repo) = repo("rust", &[("Cargo.toml", ""), ("src/main.rs", "fn main() {}\n    // do not use env!(\"CARGO_BIN_EXE_wf\")\n/// env!(\"CARGO_MANIFEST_DIR\")\n")])?;
     write(&repo, "tests/untracked.rs", "const BIN: &str = env!(\"CARGO_BIN_EXE_wf\");")?;
     let (first, _) = wf_new(&root, &repo, "first")?;
     let is_written_for_untracked = repo.join(".wf-ignore").exists();
@@ -145,6 +145,22 @@ fn wf_new_writes_rust_rule_only_when_tracked_source_compiles_in_its_path() -> Te
     assert!(wrote(&second));
     assert!(written.ends_with("\n/target/\n"), "{written}");
     assert!(!is_target_copied);
+    Ok(())
+}
+
+#[test]
+fn write_default_wf_ignore_keeps_foreign_file_with_its_temp_name() -> TestResult {
+    let (root, repo) = repo("foreign-temp", &[("pyproject.toml", "")])?;
+    let foreign = repo.join(format!(".wf-ignore.{}.tmp", std::process::id()));
+    std::fs::write(&foreign, "foreign")?;
+    let worktrees = workfree_rust::Worktree::list(Some(&repo))?;
+    let is_written = worktrees.iter().find(|wt| wt.path == repo).map(workfree_rust::Worktree::write_default_wf_ignore);
+    let kept = std::fs::read_to_string(&foreign);
+    let written = std::fs::read_to_string(repo.join(".wf-ignore"));
+    std::fs::remove_dir_all(&root)?;
+    assert!(is_written.ok_or("main worktree not listed")??);
+    assert_eq!(kept?, "foreign");
+    assert!(written?.ends_with("\n.venv/\nvenv/\n"));
     Ok(())
 }
 
