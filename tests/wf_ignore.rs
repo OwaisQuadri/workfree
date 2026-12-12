@@ -149,6 +149,19 @@ fn wf_new_writes_rust_rule_only_when_tracked_source_compiles_in_its_path() -> Te
 }
 
 #[test]
+fn wf_new_skips_commented_env_use_when_git_grep_prints_line_and_column() -> TestResult {
+    let (root, repo) = repo("rust-grep-config", &[("Cargo.toml", ""), ("src/main.rs", "fn main() {}\n// env!(\"CARGO_BIN_EXE_wf\")\n")])?;
+    git(&repo, &["config", "grep.lineNumber", "true"])?;
+    git(&repo, &["config", "grep.column", "true"])?;
+    let (out, _) = wf_new(&root, &repo, "feat")?;
+    let is_written = repo.join(".wf-ignore").exists();
+    std::fs::remove_dir_all(&root)?;
+    assert!(!wrote(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!is_written);
+    Ok(())
+}
+
+#[test]
 fn write_default_wf_ignore_keeps_foreign_file_with_its_temp_name() -> TestResult {
     let (root, repo) = repo("foreign-temp", &[("pyproject.toml", "")])?;
     let foreign = repo.join(format!(".wf-ignore.{}.tmp", std::process::id()));
