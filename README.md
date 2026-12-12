@@ -36,9 +36,9 @@ wf close
 ```text
 2 worktrees · 929 MB allocated · 464 MB saved by copy-on-write
 
-   BRANCH  PATH                                       ALLOCATED  PRIVATE          SAVED
-*  main    /private/tmp/wfreadmet/app                    465 MB   217 kB              —
- C feat    /private/tmp/wfreadmet/app.worktrees/feat     464 MB  4.10 kB  464 MB (100%)
+   BRANCH  PATH                       ALLOCATED  PRIVATE          SAVED
+*  main    ~/code/app                    465 MB   217 kB              —
+ C feat    ~/code/app.worktrees/feat     464 MB  4.10 kB  464 MB (100%)
 ```
 
 `wf close` commits your changes as `wf: checkpoint` on the branch, removes the worktree and takes you back to the main checkout.
@@ -49,7 +49,21 @@ wf close
 - `wf close --offload` pushes the branch to its remote, then deletes the local branch.
 - `.wf-ignore` lists paths that `wf new` does not copy, in `.gitignore` format.
 
-<!-- auto-close -->
+Worktrees in `<repo>.worktrees/` that nothing has changed for 3 days close on their own, with a checkpoint, the same as `wf close`. wf skips a worktree that a shell or dev server has open. Your next `wf` command shows what closed:
+
+```text
+wf: auto-closed feat (checkpoint 9b52eec) · 1.2 GB reclaimed · idle 4 days
+```
+
+Change the limit, or turn it off, for one repository:
+
+```zsh
+git config wf.autoClose 12h
+```
+
+```zsh
+git config wf.autoClose false
+```
 
 For all options, run `wf --help` or `wf <command> --help`.
 
