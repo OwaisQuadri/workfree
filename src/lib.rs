@@ -606,8 +606,8 @@ impl Worktree {
         let tip = String::from_utf8(tip).map_err(|_| WorktreeErr::DecodeError)?.trim_end().to_owned();
         let kept = |pushed_to: Option<String>, reason: KeptReason| Ok(Some(Offload::Kept { pushed_to, reason }));
         let Some(remote) = self.push_remote(&no_hooks, &branch_ref)? else { return kept(None, KeptReason::NoRemote) };
-        if self.is_default_branch(&no_hooks, &remote, branch) { return kept(None, KeptReason::DefaultBranch(remote)) }
-        let is_named_remote = git(&self.path, &without_hooks(&no_hooks, &["config", "--get", &format!("remote.{remote}.url")])).is_ok();
+        if let Some(default_remote) = self.default_branch_remote(&no_hooks, &remote, branch)? { return kept(None, KeptReason::DefaultBranch(default_remote)) }
+        let is_named_remote = ["url", "pushurl"].iter().any(|key| git(&self.path, &without_hooks(&no_hooks, &["config", "--get", &format!("remote.{remote}.{key}")])).is_ok());
         let tracking_ref = is_named_remote.then(|| format!("refs/remotes/{remote}/{branch}"));
         let is_tracked = tracking_ref.as_ref().is_some_and(|tracking_ref| git(&self.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", &tip, tracking_ref])).is_ok());
         let is_on_remote = is_tracked && {
@@ -640,11 +640,18 @@ impl Worktree {
         Ok(is_origin_present.then(|| "origin".to_owned()))
     }
 
-    fn is_default_branch(&self, no_hooks: &[OsString], remote: &str, branch: &str) -> bool {
-        match git(&self.path, &without_hooks(no_hooks, &["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")])) {
-            Ok(head) => head.trim_ascii_end() == format!("refs/remotes/{remote}/{branch}").as_bytes(),
-            Err(_) => branch == "main" || branch == "master",
+    fn default_branch_remote(&self, no_hooks: &[OsString], push_remote: &str, branch: &str) -> Result<Option<String>, WorktreeErr> {
+        let refs = git(&self.path, &without_hooks(no_hooks, &["for-each-ref", "--format=%(refname) %(symref)", "refs/remotes"]))?;
+        let refs = String::from_utf8(refs).map_err(|_| WorktreeErr::DecodeError)?;
+        let heads: Vec<(&str, &str)> = refs.lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter_map(|(refname, symref)| refname.strip_prefix("refs/remotes/")?.strip_suffix("/HEAD").map(|remote| (remote, symref)))
+            .filter(|(_, symref)| !symref.is_empty())
+            .collect();
+        if heads.is_empty() {
+            return Ok((branch == "main" || branch == "master").then(|| push_remote.to_owned()))
         }
+        Ok(heads.into_iter().find(|(remote, symref)| *symref == format!("refs/remotes/{remote}/{branch}")).map(|(remote, _)| remote.to_owned()))
     }
 
     fn is_on_remote(&self, no_hooks: &[OsString], remote: &str, branch_ref: &str, tip: &str, deadline: Instant) -> Result<bool, KeptReason> {

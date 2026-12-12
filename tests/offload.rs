@@ -227,6 +227,41 @@ fn offload_skips_default_branch_and_detached_head_and_keeps_branch_checked_out_e
 }
 
 #[test]
+fn offload_keeps_default_branch_of_origin_when_push_default_is_a_fork() -> TestResult {
+    let s = Scratch::new("fork", true)?;
+    let develop = s.worktree("develop")?;
+    let tip = s.commit_file(&develop, "d", "d")?;
+    s.git(&s.repo, &["push", "-q", "origin", "develop"])?;
+    s.git(&s.repo, &["remote", "set-head", "origin", "develop"])?;
+    s.git(&s.root, &["init", "-q", "--bare", "-b", "main", "fork.git"])?;
+    let fork = s.root.join("fork.git");
+    s.git(&s.repo, &["config", "remote.pushDefault", &fork.display().to_string()])?;
+    let (_, stderr) = s.wf(&["close", "-o", "develop"])?;
+    assert_eq!(stderr.lines().last(), Some("wf: kept branch develop: it is the default branch of origin"), "{stderr}");
+    assert_eq!(s.sha(&s.repo, "refs/heads/develop"), Some(tip));
+    assert_eq!(s.git(&fork, &["for-each-ref"])?, "");
+    Ok(())
+}
+
+#[test]
+fn offload_deletes_tracking_ref_of_remote_with_only_pushurl() -> TestResult {
+    let s = Scratch::new("pushurl", true)?;
+    s.git(&s.root, &["init", "-q", "--bare", "-b", "main", "mirror.git"])?;
+    let mirror = s.root.join("mirror.git");
+    s.git(&s.repo, &["config", "remote.mirror.pushurl", &mirror.display().to_string()])?;
+    s.git(&s.repo, &["config", "remote.mirror.fetch", "+refs/heads/*:refs/remotes/mirror/*"])?;
+    let wt = s.worktree("feat")?;
+    let tip = s.commit_file(&wt, "b", "b")?;
+    s.git(&s.repo, &["config", "branch.feat.pushRemote", "mirror"])?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert!(stderr.contains("· pushed to mirror"), "{stderr}");
+    assert_eq!(s.sha(&mirror, "feat"), Some(tip));
+    assert_eq!(s.sha(&s.repo, "refs/remotes/mirror/feat"), None);
+    assert_eq!(s.sha(&s.repo, "refs/heads/feat"), None);
+    Ok(())
+}
+
+#[test]
 fn offload_runs_pre_push_hook_and_keeps_branch_it_rejects() -> TestResult {
     let s = Scratch::new("hooks", true)?;
     let marker = s.root.join("pre-push-ran");
