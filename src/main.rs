@@ -1,7 +1,9 @@
 mod auto_close;
 mod commands;
+mod shell_hook;
 
 use commands::*;
+use shell_hook::{Shell, ShellHookErr};
 use std::process::ExitCode;
 use std::{collections::HashSet, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
 use clap::Parser;
@@ -367,8 +369,24 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Init => {
-            print!("{}", include_str!("init.zsh"));
+        Command::Init { shell, is_installing } => {
+            let result = shell.map_or_else(Shell::from_env, Ok).and_then(|shell| {
+                if !*is_installing {
+                    print!("{}", shell.hook());
+                    return Ok(())
+                }
+                let file = shell.startup_file()?;
+                if shell.install(&file)? {
+                    eprintln!("wf: added the shell hook to {}. Open a new terminal to use it.", format_path(&file));
+                } else {
+                    eprintln!("wf: the shell hook is already in {}", format_path(&file));
+                }
+                Ok::<(), ShellHookErr>(())
+            });
+            if let Err(e) = result {
+                eprintln!("wf: {e}");
+                code = ExitCode::FAILURE;
+            }
         }
 
         Command::AutoClose { repo } => auto_close::run_helper(repo),
