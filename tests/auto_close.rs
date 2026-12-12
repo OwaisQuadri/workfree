@@ -1,4 +1,4 @@
-use std::{fs::File, os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Command, Output}, time::{Duration, Instant}};
+use std::{fs::{File, OpenOptions}, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, process::{Command, Output}, time::{Duration, Instant, SystemTime}};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -209,6 +209,80 @@ fn refused_close_records_skipped_line_and_is_retried_only_after_the_limit() -> T
     let after_limit = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
     assert!(after_limit.starts_with("wf: auto-close skipped feat: "), "{after_limit}");
     assert!(wt.exists());
+    Ok(())
+}
+
+#[test]
+fn wf_open_keeps_the_idle_worktree_it_opens_from_the_helper_it_starts() -> TestResult {
+    let s = Scratch::new("open", "2s")?;
+    let wt = s.new_worktree("feat")?;
+    wait_past(Duration::from_secs(2));
+    let out = s.check(&["open", "feat"])?;
+    assert_eq!(String::from_utf8(out.stdout)?.trim_end(), wt.to_str().ok_or("path is not UTF-8")?);
+    assert!(wt.exists());
+    Ok(())
+}
+
+#[test]
+fn killed_helper_keeps_the_result_of_a_worktree_it_already_closed() -> TestResult {
+    let s = Scratch::new("killed", "2s")?;
+    s.new_worktree("one")?;
+    s.new_worktree("two")?;
+    let listed = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
+    let linked: Vec<PathBuf> = listed.lines().filter_map(|line| line.strip_prefix("worktree ")).skip(1).map(PathBuf::from).collect();
+    let [first, second] = linked.as_slice() else { return Err("expected two linked worktrees".into()) };
+    let first_name = first.file_name().ok_or("no name")?.to_str().ok_or("name is not UTF-8")?;
+    let hold = s.root.join("hold");
+    assert!(Command::new("mkfifo").arg(&hold).status()?.success());
+    let second_git_folder = s.git(second, &["rev-parse", "--absolute-git-dir"])?;
+    s.git(&s.repo, &["config", "extensions.worktreeConfig", "true"])?;
+    std::fs::write(Path::new(&second_git_folder).join("config.worktree"), format!("[include]\n\tpath = {}\n", hold.display()))?;
+    wait_past(Duration::from_secs(2));
+    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
+    let started = Instant::now();
+    let writer = loop {
+        match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&hold) {
+            Ok(writer) => break writer,
+            Err(_) if started.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(e.into())
+            }
+        }
+    };
+    helper.kill()?;
+    helper.wait()?;
+    drop(writer);
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(s.support("auto-close.json"))?)?;
+    let pending = state["repos"][s.repo.to_str().ok_or("path is not UTF-8")?]["pending"].as_array().cloned().unwrap_or_default();
+    assert!(pending.iter().any(|line| line.as_str().is_some_and(|line| line.contains(&format!("auto-closed {first_name} ")))), "{state}");
+    assert!(!first.exists());
+    Ok(())
+}
+
+#[test]
+fn pending_lines_of_every_repository_print_once_with_the_folder_name_of_other_repositories() -> TestResult {
+    let s = Scratch::new("pending", "1d")?;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+    let other = s.root.join("app");
+    let write_pending = || -> Res<()> {
+        let state = serde_json::json!({ "repos": {
+            s.repo.to_str().ok_or("path is not UTF-8")?: { "checked_at": now, "pending": ["auto-closed here"] },
+            other.to_str().ok_or("path is not UTF-8")?: { "checked_at": now, "pending": ["auto-closed there"] },
+        }});
+        std::fs::create_dir_all(s.support(""))?;
+        std::fs::write(s.support("auto-close.json"), serde_json::to_vec(&state)?)?;
+        Ok(())
+    };
+    write_pending()?;
+    let in_repo = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert_eq!(in_repo, "wf: auto-closed here\nwf: [app] auto-closed there\n");
+    write_pending()?;
+    let outside = String::from_utf8(s.wf_command(&["list"], true).current_dir(&s.root).output()?.stderr)?;
+    assert!(outside.starts_with("wf: [app] auto-closed there\nwf: [repo] auto-closed here\nwf: "), "{outside}");
+    let again = String::from_utf8(s.wf_command(&["list"], true).current_dir(&s.root).output()?.stderr)?;
+    assert!(!again.contains("auto-closed"), "{again}");
     Ok(())
 }
 

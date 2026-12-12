@@ -64,6 +64,11 @@ impl State {
         std::fs::write(&temp, serde_json::to_vec(self)?).map_err(write_failed)?;
         std::fs::rename(&temp, file).map_err(write_failed)
     }
+
+    fn add_pending(&mut self, file: &Path, repo: &Path, line: String) {
+        self.repos.entry(repo.to_path_buf()).or_default().pending.push(line);
+        let _ = self.save(file);
+    }
 }
 
 fn now() -> u64 {
@@ -95,25 +100,39 @@ fn main_checkout_of(dir: &Path) -> Option<PathBuf> {
 
 pub fn repo_due_for_check() -> Option<PathBuf> {
     if std::env::var_os(OFF_VARIABLE).is_some() || std::env::var_os("GIT_DIR").is_some() { return None }
-    let repo = main_checkout_of(&std::env::current_dir().ok()?)?;
     let file = support_file("auto-close.json")?;
+    let repo = std::env::current_dir().ok().and_then(|dir| main_checkout_of(&dir));
     let state = State::load(&file);
-    let repo_state = state.repos.get(&repo);
-    if repo_state.is_some_and(|repo_state| !repo_state.pending.is_empty()) {
-        print_pending(&repo, &file);
+    if state.repos.values().any(|repo_state| !repo_state.pending.is_empty()) {
+        print_pending(repo.as_deref(), &file);
     }
-    repo_state.is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS).then_some(repo)
+    let repo = repo?;
+    state.repos.get(&repo).is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS).then_some(repo)
 }
 
-fn print_pending(repo: &Path, file: &Path) {
+fn print_pending(current: Option<&Path>, file: &Path) {
     let Some(_lock) = lock() else { return };
     let mut state = State::load(file);
-    let Some(repo_state) = state.repos.get_mut(repo) else { return };
-    let pending = std::mem::take(&mut repo_state.pending);
-    if state.save(file).is_ok() {
-        for line in pending {
-            eprintln!("{line}");
+    let mut pending: Vec<(PathBuf, Vec<String>)> = state.repos.iter_mut()
+        .filter(|(_, repo_state)| !repo_state.pending.is_empty())
+        .map(|(repo, repo_state)| (repo.clone(), std::mem::take(&mut repo_state.pending)))
+        .collect();
+    if state.save(file).is_err() { return }
+    pending.sort_by(|(a, _), (b, _)| (Some(a.as_path()) != current, a).cmp(&(Some(b.as_path()) != current, b)));
+    for (repo, lines) in pending {
+        let prefix = match repo.file_name() {
+            Some(name) if Some(repo.as_path()) != current => format!("[{}] ", name.to_string_lossy()),
+            _ => String::new(),
+        };
+        for line in lines {
+            eprintln!("wf: {prefix}{line}");
         }
+    }
+}
+
+pub fn mark_active(worktree: &Path) {
+    if let Some(git_folder) = git_folder(worktree) && let Ok(folder) = File::open(git_folder) {
+        let _ = folder.set_modified(SystemTime::now());
     }
 }
 
@@ -136,9 +155,7 @@ pub fn run_helper(repo: &Path) {
     if now.saturating_sub(repo_state.checked_at) < CHECK_INTERVAL_SECONDS { return }
     repo_state.checked_at = now;
     if state.save(&file).is_err() { return }
-    let repo_state = state.repos.entry(repo.to_path_buf()).or_default();
-    let lines = close_idle(repo, &mut repo_state.skipped, now);
-    repo_state.pending.extend(lines);
+    close_idle(repo, &mut state, &file, now);
     let _ = state.save(&file);
 }
 
@@ -156,39 +173,41 @@ fn limit(repo: &Path) -> Result<Option<Duration>, AutoCloseErr> {
     }
 }
 
-fn close_idle(repo: &Path, skipped: &mut HashMap<PathBuf, u64>, now: u64) -> Vec<String> {
+fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
     let limit = match limit(repo) {
         Ok(Some(limit)) => limit.as_secs().max(1),
-        Ok(None) => return Vec::new(),
-        Err(e) => return vec![format!("wf: auto-close is off: {e}")],
+        Ok(None) => return,
+        Err(e) => return state.add_pending(file, repo, format!("auto-close is off: {e}")),
     };
-    let Ok(wts) = Worktree::list(Some(repo)) else { return Vec::new() };
-    let Some(folder) = wts.iter().find(|wt| wt.is_main()).and_then(Worktree::worktrees_folder).and_then(|folder| folder.canonicalize().ok()) else { return Vec::new() };
-    let Some(cwds) = process_cwds() else { return Vec::new() };
-    skipped.retain(|path, skipped_at| path.exists() && now.saturating_sub(*skipped_at) < limit);
-    let mut lines = Vec::new();
+    let Ok(wts) = Worktree::list(Some(repo)) else { return };
+    let Some(folder) = wts.iter().find(|wt| wt.is_main()).and_then(Worktree::worktrees_folder).and_then(|folder| folder.canonicalize().ok()) else { return };
+    let Some(cwds) = process_cwds() else { return };
+    state.repos.entry(repo.to_path_buf()).or_default().skipped.retain(|path, skipped_at| path.exists() && now.saturating_sub(*skipped_at) < limit);
     for wt in &wts {
-        if wt.is_main() || wt.is_locked() || skipped.contains_key(&wt.path) { continue }
+        if wt.is_main() || wt.is_locked() || state.repos.get(repo).is_some_and(|repo_state| repo_state.skipped.contains_key(&wt.path)) { continue }
         let Ok(path) = wt.path.canonicalize() else { continue };
-        if path.parent() != Some(folder.as_path()) || cwds.iter().any(|cwd| cwd.starts_with(&path)) { continue }
+        let is_busy = |cwds: &[PathBuf]| cwds.iter().any(|cwd| cwd.starts_with(&path));
+        if path.parent() != Some(folder.as_path()) || is_busy(&cwds) { continue }
         let refused = match idle_seconds(&path, now, limit) {
             Ok(idle) if idle < limit => continue,
-            Ok(idle) => match wt.close(&wts, false, None) {
-                Ok(closed) => {
-                    lines.push(format!("wf: auto-closed {} · idle {}", describe_close(&wt.name(), &closed), format_idle(idle)));
-                    if let Err(e) = record_close(repo.to_path_buf(), wt.path.clone(), wt.branch.clone(), &closed, false) {
-                        lines.push(format!("wf: warning: {e}"));
+            Ok(idle) => {
+                if process_cwds().is_none_or(|cwds| is_busy(&cwds)) { continue }
+                match wt.close(&wts, false, None) {
+                    Ok(closed) => {
+                        state.add_pending(file, repo, format!("auto-closed {} · idle {}", describe_close(&wt.name(), &closed), format_idle(idle)));
+                        if let Err(e) = record_close(repo.to_path_buf(), wt.path.clone(), wt.branch.clone(), &closed, false) {
+                            state.add_pending(file, repo, format!("warning: {e}"));
+                        }
+                        continue
                     }
-                    continue
+                    Err(e) => e.to_string(),
                 }
-                Err(e) => e.to_string(),
-            },
+            }
             Err(e) => e.to_string(),
         };
-        lines.push(format!("wf: auto-close skipped {}: {refused}", wt.name()));
-        skipped.insert(wt.path.clone(), now);
+        state.repos.entry(repo.to_path_buf()).or_default().skipped.insert(wt.path.clone(), now);
+        state.add_pending(file, repo, format!("auto-close skipped {}: {refused}", wt.name()));
     }
-    lines
 }
 
 fn idle_seconds(worktree: &Path, now: u64, limit: u64) -> Result<u64, AutoCloseErr> {

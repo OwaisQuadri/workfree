@@ -281,6 +281,7 @@ fn main() -> ExitCode {
                 });
             match created {
                 Ok((wt, is_cloned)) => {
+                    auto_close::mark_active(&wt.path);
                     if let Ok(wts) = Worktree::list(Some(&wt.path)) {
                         remember(&wts);
                     }
@@ -350,7 +351,10 @@ fn main() -> ExitCode {
                     .map(|wt| wt.path.clone())
                     .ok_or_else(|| WorktreeErr::NoWorktreeMatch(id.clone())));
             match found {
-                Ok(path) => println!("{}", path.display()),
+                Ok(path) => {
+                    auto_close::mark_active(&path);
+                    println!("{}", path.display());
+                }
                 Err(e) => {
                     eprintln!("wf: {e}");
                     code = ExitCode::FAILURE;
