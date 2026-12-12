@@ -16,6 +16,7 @@ const CLOSE_TEMP_FILE: &str = "close.json.tmp";
 const DELETE_FOLDER: &str = ".delete";
 const LOCKED_FILE: &str = "locked";
 const LOCK_REASON: &str = "wf auto-close in progress";
+const MODULES_FOLDER: &str = "modules";
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 const FWRITE: u32 = 2;
 const VDIR: libc::c_int = 2;
@@ -43,6 +44,9 @@ enum AutoCloseErr {
 
     #[error("not a worktree of this repository")]
     NotOwned,
+
+    #[error("it has submodules; close it with wf close")]
+    HasSubmodules,
 
     #[error("could not lock it: {0}")]
     LockFailed(WorktreeErr),
@@ -147,16 +151,9 @@ impl CloseRecord {
         if std::fs::symlink_metadata(&self.original).is_ok() || std::fs::rename(moved, &self.original).is_err() {
             return (checkpoint, Some(moved.to_path_buf()))
         }
-        self.unlock();
+        remove_wf_lock(&self.admin);
         let _ = std::fs::remove_dir_all(entry);
         (checkpoint, None)
-    }
-
-    fn unlock(&self) {
-        let locked = self.admin.join(LOCKED_FILE);
-        if std::fs::read_to_string(&locked).is_ok_and(|reason| reason.strip_suffix('\n') == Some(LOCK_REASON)) {
-            let _ = std::fs::remove_file(&locked);
-        }
     }
 
     fn restore_or_keep(&self, entry: &Path, moved: &Path, reason: AutoCloseErr) -> AutoCloseErr {
@@ -164,6 +161,13 @@ impl CloseRecord {
             (_, Some(path)) => AutoCloseErr::KeptInTrash { reason: Box::new(reason), path },
             (_, None) => reason,
         }
+    }
+}
+
+fn remove_wf_lock(admin: &Path) {
+    let locked = admin.join(LOCKED_FILE);
+    if std::fs::read_to_string(&locked).is_ok_and(|reason| reason.strip_suffix('\n') == Some(LOCK_REASON)) {
+        let _ = std::fs::remove_file(&locked);
     }
 }
 
@@ -292,6 +296,23 @@ fn finish_deletion(entry: &Path, record: Option<&CloseRecord>, repo: &Path, stat
 }
 
 fn recover(repo: &Path, wts: &[Worktree], state: &mut State, file: &Path, now: u64) {
+    recover_trash(repo, wts, state, file, now);
+    remove_stale_locks(repo, wts);
+}
+
+fn remove_stale_locks(repo: &Path, wts: &[Worktree]) {
+    let closing: Vec<PathBuf> = std::fs::read_dir(repo.join(TRASH_FOLDER)).into_iter().flatten()
+        .filter_map(|entry| CloseRecord::load(&entry.ok()?.path()))
+        .map(|record| record.admin)
+        .collect();
+    for admin in wts.iter().filter_map(|wt| wt.admin_folder(repo)) {
+        if !closing.contains(&admin) {
+            remove_wf_lock(&admin);
+        }
+    }
+}
+
+fn recover_trash(repo: &Path, wts: &[Worktree], state: &mut State, file: &Path, now: u64) {
     let repo_state = state.repos.entry(repo.to_path_buf()).or_default();
     let deleting_count = repo_state.deleting.len();
     repo_state.deleting.retain(|entry| std::fs::symlink_metadata(entry).is_ok());
@@ -321,7 +342,10 @@ fn recover(repo: &Path, wts: &[Worktree], state: &mut State, file: &Path, now: u
                 repo_state.skipped.insert(record.original, now);
                 (name, reason)
             }
-            _ if std::fs::read_dir(&entry).is_ok_and(|mut files| files.all(|file| file.is_ok_and(|file| file.file_name() == CLOSE_FILE || file.file_name() == CLOSE_TEMP_FILE))) => {
+            (record, _) if std::fs::read_dir(&entry).is_ok_and(|mut files| files.all(|file| file.is_ok_and(|file| file.file_name() == CLOSE_FILE || file.file_name() == CLOSE_TEMP_FILE))) => {
+                if let Some(record) = record && std::fs::symlink_metadata(&record.original).is_ok() && record.is_admin_of_original() {
+                    remove_wf_lock(&record.admin);
+                }
                 let _ = std::fs::remove_dir_all(&entry);
                 continue
             }
@@ -371,6 +395,7 @@ fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
 fn close_one(wt: &Worktree, wts: &[Worktree], repo: &Path, idle: u64, walk_started: i64, state: &mut State, file: &Path) -> Result<(), AutoCloseErr> {
     let admin = wt.admin_folder(repo).ok_or(AutoCloseErr::NotOwned)?;
     let (Some(admin_name), Some(name)) = (admin.file_name(), wt.path.file_name()) else { return Err(AutoCloseErr::NotOwned) };
+    if admin.join(MODULES_FOLDER).is_dir() { return Err(AutoCloseErr::HasSubmodules) }
     let record = CloseRecord { original: wt.path.clone(), admin: admin.clone(), head: wt.head_commit() };
     let trash = repo.join(TRASH_FOLDER);
     let mut entry_name = admin_name.to_os_string();
@@ -387,7 +412,7 @@ fn close_one(wt: &Worktree, wts: &[Worktree], repo: &Path, idle: u64, walk_start
     }
     let moved = entry.join(name);
     if let Err(source) = std::fs::rename(&wt.path, &moved) {
-        record.unlock();
+        remove_wf_lock(&record.admin);
         let _ = std::fs::remove_dir_all(&entry);
         return Err(AutoCloseErr::MoveFailed(source))
     }

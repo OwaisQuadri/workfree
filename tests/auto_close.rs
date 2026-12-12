@@ -128,7 +128,7 @@ fn git_wrapper(s: &Scratch, body: &str) -> Res<String> {
     let real_git = String::from_utf8(real_git.stdout)?.trim_end().to_owned();
     let bin = s.root.join("bin");
     std::fs::create_dir_all(&bin)?;
-    std::fs::write(bin.join("git"), format!("#!/bin/sh\n{body}\nexec '{real_git}' \"$@\"\n"))?;
+    std::fs::write(bin.join("git"), format!("#!/bin/sh\nreal_git='{real_git}'\n{body}\nexec \"$real_git\" \"$@\"\n"))?;
     std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755))?;
     Ok(format!("{}:{}", bin.display(), std::env::var("PATH")?))
 }
@@ -659,6 +659,59 @@ fn helper_killed_after_the_move_leaves_a_locked_worktree_that_the_next_command_r
     assert!(!listed.contains("locked") && !listed.contains("prunable"), "{listed}");
     let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
     assert_eq!(lines, "wf: auto-close skipped z: a check stopped during the close\n");
+    Ok(())
+}
+
+#[test]
+fn helper_killed_right_after_the_lock_leaves_no_lock_after_the_next_command() -> TestResult {
+    let s = Scratch::new("killed-after-lock", "2s")?;
+    let wt = s.new_worktree("z")?;
+    let path = git_wrapper(&s, "case \"$*\" in *'worktree lock'*) \"$real_git\" \"$@\"; kill -9 $PPID; exit 1 ;; esac")?;
+    wait_past(Duration::from_secs(2));
+    let killed = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).env("PATH", &path).status()?;
+    assert!(!killed.success());
+    assert!(wt.exists());
+    assert_eq!(std::fs::read_to_string(s.repo.join(".git/worktrees/z/locked"))?, "wf auto-close in progress\n");
+    s.wf(&["list"], true)?;
+    s.wait_for_empty_trash()?;
+    let listed = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
+    assert!(!listed.contains("locked"), "{listed}");
+    assert!(wt.exists());
+    wait_past(Duration::from_secs(2));
+    s.reset_check()?;
+    s.check(&["list"])?;
+    assert!(!wt.exists());
+    let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert!(lines.starts_with("wf: auto-closed z "), "{lines}");
+    Ok(())
+}
+
+#[test]
+fn worktree_with_an_initialized_submodule_is_skipped_and_plain_close_still_checkpoints_it() -> TestResult {
+    let s = Scratch::new("submodule", "2s")?;
+    let lib = s.root.join("lib");
+    std::fs::create_dir(&lib)?;
+    s.git(&lib, &["init", "-q", "-b", "main"])?;
+    std::fs::write(lib.join("l"), "l")?;
+    s.git(&lib, &["add", "l"])?;
+    s.git(&lib, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "lib"])?;
+    s.git(&s.repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.to_str().ok_or("path is not UTF-8")?, "lib"])?;
+    s.git(&s.repo, &["commit", "-qm", "lib"])?;
+    let wt = s.new_worktree("z")?;
+    s.git(&wt, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"])?;
+    std::fs::write(wt.join("lib/l"), "edited")?;
+    wait_past(Duration::from_secs(2));
+    s.check(&["list"])?;
+    let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert_eq!(lines, "wf: auto-close skipped z: it has submodules; close it with wf close\n");
+    assert_eq!(std::fs::read_to_string(wt.join("lib/l"))?, "edited");
+    let listed = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
+    assert!(!listed.contains("locked"), "{listed}");
+    assert!(std::fs::read_dir(s.repo.join(".git/wf-trash")).map_or(true, |mut entries| entries.next().is_none()));
+    let closed = s.wf(&["close", "z"], false)?;
+    assert!(closed.status.success(), "{}", String::from_utf8_lossy(&closed.stderr));
+    assert!(!wt.exists());
+    assert_eq!(s.git(&s.repo.join("lib"), &["show", "wf/checkpoint/z:l"])?, "edited");
     Ok(())
 }
 
