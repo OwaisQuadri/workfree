@@ -13,6 +13,8 @@ use std::{ptr::NonNull, fs::metadata, os::unix::fs::{MetadataExt, PermissionsExt
 use thiserror::Error;
 use std::io::ErrorKind;
 
+const CHECKPOINT_MESSAGE: &str = "wf: checkpoint";
+
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: Option<String>,
@@ -65,7 +67,8 @@ impl NestedCheckpointPlan {
         if is_same_tree_and_parents && is_wf_checkpoint {
             return Ok(Some((existing.clone(), Some(existing))))
         }
-        if !is_same_tree_and_parents && git(&self.repo.path, &without_hooks(&self.no_hooks, &["merge-base", "--is-ancestor", &existing, &commit])).is_err() {
+        let is_existing_wf_checkpoint = is_same_tree_and_parents && git(&self.matching, &without_hooks(&self.matching_no_hooks, &["--no-lazy-fetch", "log", "-1", "--no-show-signature", "--format=%B", &existing]))?.trim_ascii_end() == CHECKPOINT_MESSAGE.as_bytes();
+        if !is_existing_wf_checkpoint && git(&self.repo.path, &without_hooks(&self.no_hooks, &["merge-base", "--is-ancestor", &existing, &commit])).is_err() {
             return Err(WorktreeErr::CheckpointBranchDiverged { nested: self.repo.path.clone(), matching: self.matching.clone(), branch: branch.to_owned() })
         }
         Ok(Some((commit, Some(existing))))
@@ -450,6 +453,13 @@ impl Worktree {
         for plan in plans {
             if let Some((commit, existing)) = plan.checkpoint_commit(&checkpoint_branch)? { branch_moves.push((plan, commit, existing)) }
         }
+        let mut matching_repositories: HashMap<(u64, u64), &Path> = HashMap::new();
+        for (plan, _, _) in &branch_moves {
+            let Some(identity) = common_dir_identity(&plan.matching) else { continue };
+            if let Some(first) = matching_repositories.insert(identity, &plan.repo.path) {
+                return Err(WorktreeErr::CheckpointRepositoryShared { first: first.to_path_buf(), second: plan.repo.path.clone(), matching: plan.matching.clone(), branch: checkpoint_branch })
+            }
+        }
         for (plan, commit, existing) in &branch_moves {
             if existing.as_ref() != Some(commit) { plan.refuse_unwritable_branch(&checkpoint_branch, existing.as_deref())? }
         }
@@ -638,7 +648,7 @@ impl Worktree {
         if let Some(head) = head {
             commit_tree.extend(["-p", head]);
         }
-        commit_tree.extend(["-m", "wf: checkpoint"]);
+        commit_tree.extend(["-m", CHECKPOINT_MESSAGE]);
         let commit = git(&self.path, &without_hooks(no_hooks, &commit_tree))?;
         let commit = String::from_utf8(commit).map_err(|_| WorktreeErr::DecodeError)?;
         Ok(Some(Checkpoint { commit: commit.trim_end().to_owned(), head: head.map(str::to_owned) }))
@@ -1144,6 +1154,9 @@ pub enum WorktreeErr {
     #[error("{} cannot take branch {branch} for the checkpoint of {}: {reason}; rename or delete the branch in the way, or use --force to discard the changes in {}", matching.display(), nested.display(), nested.display())]
     CheckpointBranchUnwritable { nested: PathBuf, matching: PathBuf, branch: String, reason: String },
 
+    #[error("{} and {} both checkpoint into the git repository {}, so they cannot share branch {branch}; make them separate repositories in the main checkout, or use --force to discard their changes", first.display(), second.display(), matching.display())]
+    CheckpointRepositoryShared { first: PathBuf, second: PathBuf, matching: PathBuf, branch: String },
+
     #[error("{} could not receive the checkpoint of {}: {reason}; if {} is a shallow clone, run git fetch --unshallow in it, or use --force to discard its changes", matching.display(), nested.display(), nested.display())]
     CheckpointCopyFailed { nested: PathBuf, matching: PathBuf, reason: String },
 
@@ -1199,7 +1212,8 @@ impl WorktreeErr {
             | Self::CheckpointBranchBlocked { .. }
             | Self::CheckpointBranchCheckedOut { .. }
             | Self::CheckpointBranchUnwritable { .. }
-            | Self::CheckpointCopyFailed { .. })
+            | Self::CheckpointCopyFailed { .. }
+            | Self::CheckpointRepositoryShared { .. })
     }
 }
 
@@ -1988,6 +2002,40 @@ mod tests {
         assert_eq!(close(&repo, &wt, false)?, None);
         assert_eq!(git(&main_copy, &["rev-parse", "wf/checkpoint/feat"])?, head);
         assert_eq!(git(&main_copy, &["log", "-1", "--format=%s", "wf/checkpoint/feat"])?, b"user\n");
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_moving_checkpoint_branch_off_user_commit_with_same_tree_and_parents() -> TestResult {
+        let (repo, main_copy, wt, relative) = nested_copy_worktree("close-nested-user-branch-commit")?;
+        let copy = wt.join(&relative);
+        std::fs::write(copy.join("n"), "edited")?;
+        git(&copy, &["add", "n"])?;
+        git(&copy, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "release notes v2"])?;
+        git(&copy, &["push", "-q", &main_copy.display().to_string(), "HEAD:refs/heads/wf/checkpoint/feat"])?;
+        let release_notes = git(&copy, &["rev-parse", "HEAD"])?;
+        git(&copy, &["reset", "-q", "--soft", "HEAD~1"])?;
+        git(&copy, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "wip"])?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::CheckpointBranchDiverged { branch, .. }) if branch == "wf/checkpoint/feat"));
+        assert_eq!(git(&main_copy, &["rev-parse", "wf/checkpoint/feat"])?, release_notes);
+        assert!(wt.exists());
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_two_nested_repositories_checkpointing_into_one_repository_before_any_branch_moves() -> TestResult {
+        let (repo, main_copy, wt, relative) = nested_copy_worktree("close-nested-shared-repository")?;
+        git(&main_copy, &["worktree", "add", "-q", "-b", "ybr", &repo.join("vendor/y").display().to_string()])?;
+        let other = wt.join("vendor/y");
+        let _ = std::fs::remove_dir_all(&other);
+        git(&repo, &["clone", "-q", &main_copy.display().to_string(), &other.display().to_string()])?;
+        std::fs::write(wt.join(&relative).join("n"), "edited")?;
+        std::fs::write(other.join("n"), "edited")?;
+        let refs = all_refs(&[&repo, &main_copy])?;
+        let closed = close(&repo, &wt, false);
+        assert_eq!(all_refs(&[&repo, &main_copy])?, refs);
+        assert!(matches!(&closed, Err(e @ WorktreeErr::CheckpointRepositoryShared { .. }) if e.is_force_hint()), "{:?}", closed.err());
+        assert!(wt.exists());
         Ok(remove_temp(&repo)?)
     }
 
