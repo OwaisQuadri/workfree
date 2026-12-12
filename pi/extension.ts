@@ -1,6 +1,6 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
@@ -221,6 +221,11 @@ function canonical(path: string): string {
   return existsSync(path) ? realpathSync(path) : path;
 }
 
+function identity(path: string): string | undefined {
+  const stats = statSync(path, { throwIfNoEntry: false });
+  return stats && `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
+}
+
 function isInside({ path, folder }: { path: string; folder: string }): boolean {
   const offset = relative(canonical(folder), canonical(path));
   return offset === "" || (!offset.startsWith("..") && !isAbsolute(offset));
@@ -245,7 +250,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     return true;
   };
   isBuilt();
-  const createdPaths = new Set<string>();
+  const createdPaths = new Map<string, string>();
 
   pi.on("tool_call", (event) => {
     if (!isToolCallEventType("bash", event)) return;
@@ -289,7 +294,9 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
           throw new Error(`This Pi session runs in ${path}. Close it from another session or from the main checkout.`);
         }
         const key = canonical(path);
-        if (params.force && !createdPaths.has(key) && !(ctx.hasUI && (await ctx.ui.confirm("Discard uncommitted work?", path)))) {
+        const recorded = createdPaths.get(key);
+        const isCreatedHere = recorded !== undefined && recorded === identity(key);
+        if (params.force && !isCreatedHere && !(ctx.hasUI && (await ctx.ui.confirm("Discard uncommitted work?", path)))) {
           throw new Error("force needs the user to approve");
         }
         const result = await run(["close", ...(params.offload ? ["--offload"] : []), ...(params.force ? ["--force"] : []), ...named]);
@@ -302,7 +309,11 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
 
       const result = await run(action === "new" ? ["new", "--open", ...named] : ["open", ...named]);
       const path = result.stdout.split("\n")[0].trim();
-      if (action === "new") createdPaths.add(canonical(path));
+      if (action === "new") {
+        const key = canonical(path);
+        const id = identity(key);
+        if (id !== undefined) createdPaths.set(key, id);
+      }
       const guidance = `Work in ${path}: use absolute paths with read/edit/write. Prefix each bash command with this line, quoted for the shell:\ncd ${shellQuote(path)} &&`;
       return {
         content: [{ type: "text", text: [path, result.stderr.trim(), guidance].filter(Boolean).join("\n") }],
