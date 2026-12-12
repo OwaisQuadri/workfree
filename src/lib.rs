@@ -1631,6 +1631,7 @@ impl CacheUpdate {
 }
 
 pub enum FolderHistory {
+    Expired,
     Changed,
     Unchanged { checked_through: u64 },
     Unfinished,
@@ -1638,9 +1639,9 @@ pub enum FolderHistory {
 
 impl WorktreeStorageCacheEntry {
     pub fn revalidate(&mut self, path: &Path, history_wait: Duration) -> FolderHistory {
-        let Some(elapsed) = self.cached_at.elapsed().ok() else { return FolderHistory::Changed };
-        let Some(uuid) = volume_uuid(path) else { return FolderHistory::Changed };
-        if elapsed >= Duration::from_hours(24) || uuid != self.db_uuid { return FolderHistory::Changed }
+        let Some(elapsed) = self.cached_at.elapsed().ok() else { return FolderHistory::Expired };
+        let Some(uuid) = volume_uuid(path) else { return FolderHistory::Expired };
+        if elapsed >= Duration::from_hours(24) || uuid != self.db_uuid { return FolderHistory::Expired }
         let history = folder_history(path, self.since_event_id, history_wait);
         if let FolderHistory::Unchanged { checked_through } = history {
             self.since_event_id = checked_through;
@@ -1754,8 +1755,8 @@ pub fn measure_all(wts: &[Worktree], history_wait: Duration) -> Vec<Result<Workt
             };
             match cached.revalidate(p, history_wait) {
                 FolderHistory::Unchanged { .. } => (Ok(cached.storage), Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: cached }), false),
-                FolderHistory::Unfinished => (Ok(cached.storage), None, true),
-                FolderHistory::Changed => {
+                FolderHistory::Changed | FolderHistory::Unfinished => (Ok(cached.storage), None, true),
+                FolderHistory::Expired => {
                     let (storage_result, update) = measure_for_cache(w, Some(cached.cached_at));
                     (storage_result, update, false)
                 }
@@ -1765,19 +1766,19 @@ pub fn measure_all(wts: &[Worktree], history_wait: Duration) -> Vec<Result<Workt
     });
     let mut storages = Vec::with_capacity(checked.len());
     let mut updates = Vec::new();
-    let mut unfinished = Vec::new();
-    for (wt, (storage, update, is_unfinished)) in wts.iter().zip(checked) {
+    let mut stale = Vec::new();
+    for (wt, (storage, update, is_stale)) in wts.iter().zip(checked) {
         updates.extend(update);
-        if is_unfinished {
-            unfinished.push(wt.path.clone());
+        if is_stale {
+            stale.push(wt.path.clone());
         }
         storages.push(storage);
     }
     if !updates.is_empty() {
         update_cache(|cache| updates.into_iter().for_each(|update| update.apply(cache)));
     }
-    if !unfinished.is_empty() {
-        start_cache_refresh(&unfinished);
+    if !stale.is_empty() {
+        start_cache_refresh(&stale);
     }
     storages
 }
@@ -1803,7 +1804,7 @@ pub fn refresh_cache(paths: &[PathBuf]) {
             let mut cached = cache.get(p).copied()?;
             match cached.revalidate(p, Duration::MAX) {
                 FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: cached }),
-                FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
+                FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
             }
         })).collect();
         handles.into_iter().filter_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()

@@ -42,9 +42,17 @@ impl Scratch {
         self.root.join("Library/Caches/workfree")
     }
 
-    fn since_event_id(&self) -> Option<u64> {
+    fn cache_entry(&self) -> Option<serde_json::Value> {
         let cache: serde_json::Value = serde_json::from_slice(&std::fs::read(self.cache_folder().join("WorktreeStorageCacheEntries.json")).ok()?).ok()?;
-        cache[self.worktree.to_str()?]["since_event_id"].as_u64()
+        Some(cache[self.worktree.to_str()?].clone())
+    }
+
+    fn since_event_id(&self) -> Option<u64> {
+        self.cache_entry()?["since_event_id"].as_u64()
+    }
+
+    fn cached_private(&self) -> Option<u64> {
+        self.cache_entry()?["storage"]["private"].as_u64()
     }
 
     fn remove(&self) -> std::io::Result<()> {
@@ -66,6 +74,29 @@ fn list_after_history_wait_ends_starts_helper_that_moves_event_id_forward() -> T
     let started = Instant::now();
     while scratch.since_event_id().is_none_or(|since| since <= measured) {
         if started.elapsed() > Duration::from_secs(20) { return Err("the cache refresh helper did not update the cache".into()) }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_helper_end(&scratch)?;
+    Ok(scratch.remove()?)
+}
+
+#[test]
+fn list_after_change_prints_cached_size_and_helper_caches_new_size() -> TestResult {
+    let scratch = Scratch::new("changed")?;
+    let first = scratch.wf_list(&[])?;
+    assert!(!scratch.cache_folder().join("refresh.lock").exists());
+    let measured_at = scratch.since_event_id().ok_or("wf list did not cache the worktree")?;
+    let measured = scratch.cached_private().ok_or("wf list did not cache the worktree size")?;
+    std::fs::write(scratch.worktree.join("big"), vec![1u8; 1_000_000])?;
+    let started = Instant::now();
+    while unsafe { objc2_core_services::FSEventsGetCurrentEventId() } <= measured_at {
+        if started.elapsed() > Duration::from_secs(5) { return Err("no file system event after the write".into()) }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let second = scratch.wf_list(&["--history-wait-ms", "10000"])?;
+    assert_eq!(String::from_utf8_lossy(&second.stdout), String::from_utf8_lossy(&first.stdout));
+    while scratch.cached_private().is_none_or(|private| private <= measured) {
+        if started.elapsed() > Duration::from_secs(20) { return Err("the cache refresh helper did not cache the new size".into()) }
         std::thread::sleep(Duration::from_millis(20));
     }
     wait_for_helper_end(&scratch)?;
