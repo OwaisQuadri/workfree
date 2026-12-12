@@ -73,21 +73,22 @@ pi install git:github.com/OwaisQuadri/workfree
 
 ## Other coding agents
 
-If you use another coding agent, such as Claude Code, Codex or Cursor, paste this prompt into its chat once. The agent installs wf and adds rules for wf to its own instructions.
+If you use another coding agent, such as Claude Code, Codex or Cursor, paste this into its chat once:
 
 ```text
-Set up wf (workfree) for yourself. wf makes git worktrees as copy-on-write clones.
-1. If `command -v wf` finds nothing, install wf: curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | sh
-2. Add the rules below to the instructions file that you read, such as AGENTS.md, CLAUDE.md or .cursor/rules. Use the file for this project or the global file. If you are not sure which, ask me.
-   - When a task needs a separate checkout, run `command wf new <branch> --open`. It prints the absolute path of the new worktree. `command` skips the wf shell hook, which changes the folder and does not print the path.
-   - Each shell command runs in a new process. Prefix each command with `cd '<path>' &&`, and give file tools paths under <path>.
-   - To get the path of an existing worktree, run `command wf open <name>`.
-   - Run `wf list` to see the worktrees and `wf status` to see the disk they save.
-   - When the task is done, run `wf close <name>`. It commits uncommitted work as a checkpoint commit, then deletes the worktree folder.
-   - Use `--offload` (pushes the branch) or `--force` (deletes uncommitted work) only when the user asks.
-   - Never delete a worktree folder by hand.
-3. Tell me what you installed and which file you changed.
+Set up workfree for yourself: install `wf` from https://github.com/OwaisQuadri/workfree if it is missing,
+then add the "Rules for agents" from its README to your instructions file. Tell me what you changed.
 ```
+
+### Rules for agents
+
+- For a task that needs its own checkout, run `command wf new <branch> --open`. It prints the absolute path of the new worktree. `command` skips the wf shell hook, which changes the folder and prints nothing.
+- Each shell command runs in a new process. Start each command with `cd '<path>' &&`, and give file tools paths under `<path>`.
+- To get the path of an existing worktree, run `command wf open <name>`.
+- Run `wf list` to see the worktrees and `wf status` to see the disk they save.
+- When the task is done, run `wf close <name>`. It commits uncommitted work as a checkpoint commit, then deletes the folder.
+- Use `--offload` (pushes the branch) or `--force` (deletes uncommitted work) only when the user asks.
+- Never delete a worktree folder by hand.
 
 ## Contributing
 
