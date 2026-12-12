@@ -277,6 +277,19 @@ fn offload_frees_nothing_while_another_worktree_holds_index_lock() -> TestResult
 }
 
 #[test]
+fn offload_pushes_no_tags_when_push_follow_tags_is_set() -> TestResult {
+    let s = Scratch::new("follow-tags", true)?;
+    let wt = s.worktree("feat")?;
+    s.commit_file(&wt, "b", "b")?;
+    s.git(&wt, &["tag", "-a", "-m", "local", "v-local"])?;
+    s.git(&s.repo, &["config", "push.followTags", "true"])?;
+    s.wf(&["close", "-o", "feat"])?;
+    let listed = s.git(&s.repo, &["ls-remote", &s.origin.display().to_string()])?;
+    assert!(listed.contains("refs/heads/feat") && !listed.contains("refs/tags/"), "{listed}");
+    Ok(())
+}
+
+#[test]
 fn close_without_offload_keeps_branch_and_pushes_nothing() -> TestResult {
     let s = Scratch::new("plain", true)?;
     let marker = s.root.join("pre-push-ran");

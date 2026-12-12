@@ -52,8 +52,8 @@ pub enum KeptReason {
     #[error("could not push to {remote}: {reason}")]
     PushFailed { remote: String, reason: String },
 
-    #[error("the push to {0} took longer than 30 s")]
-    PushTimedOut(String),
+    #[error("talking to {0} took longer than 30 s")]
+    RemoteTimedOut(String),
 
     #[error("pushed to {remote}, but could not delete it: {error}")]
     DeleteAfterPushFailed { remote: String, error: Box<WorktreeErr> },
@@ -586,14 +586,15 @@ impl Worktree {
             None => e,
         })?;
         let offload = match (offload_progress, &self.branch) {
-            (Some(progress), Some(branch)) => main.offload(branch, progress).unwrap_or_else(|e| Some(Offload::Kept { pushed_to: None, reason: KeptReason::Local(Box::new(e)) })),
+            (Some(progress), Some(branch)) => main.offload(branch, progress, REMOTE_DEADLINE).unwrap_or_else(|e| Some(Offload::Kept { pushed_to: None, reason: KeptReason::Local(Box::new(e)) })),
             _ => None,
         };
         let objects_freed = objects_before.zip(loose_objects_size(&main.path)).map_or(0, |(before, after)| i64::try_from(i128::from(before) - i128::from(after)).unwrap_or(0));
         Ok(Closed { checkpoint, nested_checkpoints, storage, offload, objects_freed })
     }
 
-    fn offload(&self, branch: &str, progress: &mut dyn FnMut(&str)) -> Result<Option<Offload>, WorktreeErr> {
+    fn offload(&self, branch: &str, progress: &mut dyn FnMut(&str), budget: Duration) -> Result<Option<Offload>, WorktreeErr> {
+        let deadline = Instant::now() + budget;
         let no_hooks = no_hooks(&self.path)?;
         let branch_ref = format!("refs/heads/{branch}");
         let Ok(tip) = git(&self.path, &without_hooks(&no_hooks, &["rev-parse", "--verify", "-q", &format!("{branch_ref}^{{commit}}")])) else { return Ok(None) };
@@ -602,10 +603,17 @@ impl Worktree {
         let Some(remote) = self.push_remote(&no_hooks, &branch_ref)? else { return kept(None, KeptReason::NoRemote) };
         if self.is_default_branch(&no_hooks, &remote, branch) { return kept(None, KeptReason::DefaultBranch(remote)) }
         let tracking_ref = format!("refs/remotes/{remote}/{branch}");
-        let is_on_remote = self.is_on_remote(&no_hooks, &remote, &branch_ref, &tip, &tracking_ref);
+        let is_tracked = git(&self.path, &without_hooks(&no_hooks, &["merge-base", "--is-ancestor", &tip, &tracking_ref])).is_ok();
+        let is_on_remote = is_tracked && {
+            progress(&format!("checking {remote}…"));
+            match self.is_on_remote(&no_hooks, &remote, &branch_ref, &tip, deadline) {
+                Ok(is_on_remote) => is_on_remote,
+                Err(reason) => return kept(None, reason),
+            }
+        };
         if !is_on_remote {
             progress(&format!("pushing {branch} to {remote}…"));
-            if let Err(reason) = self.push_branch(&remote, branch, &tip) { return kept(None, reason) }
+            if let Err(reason) = self.push_branch(&remote, branch, &tip, deadline) { return kept(None, reason) }
         }
         let pushed_to = (!is_on_remote).then(|| remote.clone());
         if let Some(wt) = Worktree::list(Some(&self.path)).unwrap_or_default().into_iter().find(|wt| wt.branch.as_deref() == Some(branch)) {
@@ -635,22 +643,24 @@ impl Worktree {
         }
     }
 
-    fn is_on_remote(&self, no_hooks: &[OsString], remote: &str, branch_ref: &str, tip: &str, tracking_ref: &str) -> bool {
-        let is_ancestor = |commit: &str| git(&self.path, &without_hooks(no_hooks, &["merge-base", "--is-ancestor", tip, commit])).is_ok();
-        if !is_ancestor(tracking_ref) { return false }
+    fn is_on_remote(&self, no_hooks: &[OsString], remote: &str, branch_ref: &str, tip: &str, deadline: Instant) -> Result<bool, KeptReason> {
         let mut ls_remote = Command::new("git");
         ls_remote.current_dir(&self.path).env_remove("GIT_CONFIG").args(no_hooks).args(["ls-remote", remote, branch_ref]);
-        let Ok(listed) = run_with_deadline(ls_remote, REMOTE_DEADLINE) else { return false };
+        let listed = match run_with_deadline(ls_remote, deadline.saturating_duration_since(Instant::now())) {
+            Ok(listed) => listed,
+            Err(RunErr::TimedOut) => return Err(KeptReason::RemoteTimedOut(remote.to_owned())),
+            Err(RunErr::Io(_)) => return Ok(false),
+        };
         let suffix = format!("\t{branch_ref}");
         let server_tip = listed.status.success().then(|| String::from_utf8_lossy(&listed.stdout).lines().find_map(|line| line.strip_suffix(&suffix).map(str::to_owned))).flatten();
-        server_tip.is_some_and(|server_tip| is_ancestor(&server_tip))
+        Ok(server_tip.is_some_and(|server_tip| git(&self.path, &without_hooks(no_hooks, &["merge-base", "--is-ancestor", tip, &server_tip])).is_ok()))
     }
 
-    fn push_branch(&self, remote: &str, branch: &str, tip: &str) -> Result<(), KeptReason> {
+    fn push_branch(&self, remote: &str, branch: &str, tip: &str, deadline: Instant) -> Result<(), KeptReason> {
         let mut push = Command::new("git");
-        push.current_dir(&self.path).env_remove("GIT_CONFIG").args(["push", "--porcelain", "--recurse-submodules=no", remote, &format!("{tip}:refs/heads/{branch}")]);
-        let out = run_with_deadline(push, REMOTE_DEADLINE).map_err(|e| match e {
-            RunErr::TimedOut => KeptReason::PushTimedOut(remote.to_owned()),
+        push.current_dir(&self.path).env_remove("GIT_CONFIG").args(["push", "--porcelain", "--recurse-submodules=no", "--no-follow-tags", remote, &format!("{tip}:refs/heads/{branch}")]);
+        let out = run_with_deadline(push, deadline.saturating_duration_since(Instant::now())).map_err(|e| match e {
+            RunErr::TimedOut => KeptReason::RemoteTimedOut(remote.to_owned()),
             RunErr::Io(e) => KeptReason::PushFailed { remote: remote.to_owned(), reason: e.to_string() },
         })?;
         if out.status.success() { return Ok(()) }
@@ -2125,6 +2135,37 @@ mod tests {
         let ran = run_with_deadline(sleep, Duration::from_millis(100));
         assert!(matches!(ran, Err(RunErr::TimedOut)));
         assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn offload_spends_one_budget_on_slow_remote_and_skips_push_after_check_times_out() -> TestResult {
+        let (repo, wt) = feat_worktree("offload-budget")?;
+        let origin = repo.with_file_name("origin.git");
+        git(&repo, &["init", "-q", "--bare", &origin.to_string_lossy()])?;
+        git(&repo, &["remote", "add", "origin", &origin.to_string_lossy()])?;
+        git(&repo, &["push", "-q", "origin", "feat"])?;
+        git(&repo, &["fetch", "-q", "origin"])?;
+        git(&repo, &["config", "remote.origin.uploadpack", "sleep 3; git-upload-pack"])?;
+        git(&repo, &["config", "remote.origin.receivepack", "sleep 3; git-receive-pack"])?;
+        let marker = repo.with_file_name("pre-push-ran");
+        let hook = repo.join(".git/hooks/pre-push");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        git(&repo, &["worktree", "remove", &wt.to_string_lossy()])?;
+        let wts = Worktree::list(Some(&repo))?;
+        let main = wts.iter().find(|wt| wt.is_main).ok_or(WorktreeErr::NotGitRepo)?;
+        let mut lines = Vec::new();
+        let started = Instant::now();
+        let offload = main.offload("feat", &mut |line| lines.push(line.to_owned()), Duration::from_millis(800))?;
+        let elapsed = started.elapsed();
+        let is_kept_for_timeout = matches!(offload, Some(Offload::Kept { pushed_to: None, reason: KeptReason::RemoteTimedOut(_) }));
+        let is_marker_present = marker.exists();
+        let is_branch_present = git(&repo, &["rev-parse", "--verify", "-q", "refs/heads/feat"]).is_ok();
+        remove_temp(&repo)?;
+        assert!(elapsed < Duration::from_millis(1400), "{elapsed:?}");
+        assert!(is_kept_for_timeout && is_branch_present && !is_marker_present);
+        assert_eq!(lines, ["checking origin…"]);
         Ok(())
     }
 
