@@ -641,17 +641,21 @@ impl Worktree {
     }
 
     fn default_branch_remote(&self, no_hooks: &[OsString], push_remote: &str, branch: &str) -> Result<Option<String>, WorktreeErr> {
-        let refs = git(&self.path, &without_hooks(no_hooks, &["for-each-ref", "--format=%(refname) %(symref)", "refs/remotes"]))?;
-        let refs = String::from_utf8(refs).map_err(|_| WorktreeErr::DecodeError)?;
-        let heads: Vec<(&str, &str)> = refs.lines()
-            .filter_map(|line| line.split_once(' '))
-            .filter_map(|(refname, symref)| refname.strip_prefix("refs/remotes/")?.strip_suffix("/HEAD").map(|remote| (remote, symref)))
-            .filter(|(_, symref)| !symref.is_empty())
-            .collect();
-        if heads.is_empty() {
-            return Ok((branch == "main" || branch == "master").then(|| push_remote.to_owned()))
+        let remotes = git(&self.path, &without_hooks(no_hooks, &["remote"]))?;
+        let remotes = String::from_utf8(remotes).map_err(|_| WorktreeErr::DecodeError)?;
+        let mut is_any_head = false;
+        for remote in remotes.lines() {
+            let head = Command::new("git").current_dir(&self.path).env("WF_HOOK_OFF", "false").env_remove("GIT_CONFIG")
+                .args(without_hooks(no_hooks, &["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")]))
+                .output().map_err(|_| WorktreeErr::GitError)?;
+            match head.status.code() {
+                Some(0) => is_any_head = true,
+                Some(1) => continue,
+                _ => return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&head.stderr).trim().to_owned())),
+            }
+            if head.stdout.trim_ascii_end() == format!("refs/remotes/{remote}/{branch}").as_bytes() { return Ok(Some(remote.to_owned())) }
         }
-        Ok(heads.into_iter().find(|(remote, symref)| *symref == format!("refs/remotes/{remote}/{branch}")).map(|(remote, _)| remote.to_owned()))
+        Ok((!is_any_head && (branch == "main" || branch == "master")).then(|| push_remote.to_owned()))
     }
 
     fn is_on_remote(&self, no_hooks: &[OsString], remote: &str, branch_ref: &str, tip: &str, deadline: Instant) -> Result<bool, KeptReason> {

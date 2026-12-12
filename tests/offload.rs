@@ -244,6 +244,24 @@ fn offload_keeps_default_branch_of_origin_when_push_default_is_a_fork() -> TestR
 }
 
 #[test]
+fn offload_keeps_default_branch_when_remote_head_points_at_deleted_branch() -> TestResult {
+    for remote in ["origin", "team/up"] {
+        let s = Scratch::new(&format!("broken-head-{}", remote.replace('/', "-")), true)?;
+        if remote != "origin" {
+            s.git(&s.repo, &["remote", "add", remote, &s.origin.display().to_string()])?;
+        }
+        s.git(&s.repo, &["symbolic-ref", &format!("refs/remotes/{remote}/HEAD"), &format!("refs/remotes/{remote}/develop")])?;
+        let develop = s.worktree("develop")?;
+        let tip = s.commit_file(&develop, "d", "d")?;
+        let (_, stderr) = s.wf(&["close", "-o", "develop"])?;
+        assert_eq!(stderr.lines().last(), Some(format!("wf: kept branch develop: it is the default branch of {remote}").as_str()), "{stderr}");
+        assert_eq!(s.sha(&s.repo, "refs/heads/develop"), Some(tip));
+        assert_eq!(s.sha(&s.origin, "develop"), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn offload_deletes_tracking_ref_of_remote_with_only_pushurl() -> TestResult {
     let s = Scratch::new("pushurl", true)?;
     s.git(&s.root, &["init", "-q", "--bare", "-b", "main", "mirror.git"])?;
