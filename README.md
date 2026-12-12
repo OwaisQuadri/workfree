@@ -71,6 +71,24 @@ This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf
 pi install git:github.com/OwaisQuadri/workfree
 ```
 
+## Other coding agents
+
+If your agent is not Pi, for example Claude Code, Codex or Cursor, paste this text into its instructions file (`AGENTS.md`, `CLAUDE.md` or `.cursorrules`) or into the chat:
+
+```text
+This repository uses wf (workfree), which makes git worktrees as copy-on-write clones.
+When a task needs a separate checkout, run `command wf new <branch> --open`. It prints the absolute path of the new worktree.
+Omit <branch> to get a generated branch name. The name of an existing branch checks out that branch.
+Always write `command wf` for new and open. Without `command`, the wf shell hook changes the folder and does not print the path.
+Each shell command runs in a new process, so you cannot stay in that folder. Prefix each command with `cd '<path>' &&`, and give file tools paths under <path>.
+To get the path of an existing worktree, run `command wf open <name>`.
+Run `wf list` to see the worktrees and their sizes, and `wf status` to see the disk they save.
+When the task is done, run `wf close <name>`. It commits uncommitted work as a `wf: checkpoint` commit on the branch, then deletes the worktree folder. The branch stays.
+Add `--offload` only when the user asks. It pushes the branch to its remote, then deletes the local branch.
+Add `--force` only when the user tells you to discard the work. It deletes uncommitted work without a checkpoint.
+Close only the worktrees that you created or that the user names. Do not delete worktree folders by hand.
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
