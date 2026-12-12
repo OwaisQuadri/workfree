@@ -16,9 +16,9 @@ Requires macOS with APFS, git 2.44 or newer, and Rust to build (the install scri
 curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | sh
 ```
 
-The script puts `wf` in `~/.local/bin`. If that folder is not on your `PATH`, the script shows the line to add. To use another folder, put `WF_INSTALL_DIR=<folder>` before `sh` or `./install.sh`. To build another branch or tag, put `WF_REF=<ref>` before `sh`, for example `curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | WF_REF=<ref> sh`. From a clone, `./install.sh` builds that checkout and ignores `WF_REF`.
+The script puts `wf` in `~/.local/bin`. If that folder is not on your `PATH`, the script shows the lines to add, the `PATH` line first and then the shell hook line. To use another folder, put `WF_INSTALL_DIR=<folder>` before `sh` or `./install.sh`. To build another branch or tag, put `WF_REF=<ref>` before `sh`, for example `curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | WF_REF=<ref> sh`. From a clone, `./install.sh` builds that checkout and ignores `WF_REF`.
 
-The script also adds the shell hook for your login shell (zsh, bash or fish), so that `wf open`, `wf new --open` and `wf close` can change the folder of your shell. After the install, open a new terminal. To set up another shell or to add the hook by hand, see `wf init --help`.
+When the folder is on your `PATH`, the script also adds the shell hook for your login shell (zsh, bash or fish), so that `wf open`, `wf new --open` and `wf close` can change the folder of your shell. After the install, open a new terminal. To set up another shell or to add the hook by hand, see `wf init --help`.
 
 ## Use
 

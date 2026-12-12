@@ -23,6 +23,16 @@ fn non_empty_var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
+fn bash_login_fallback(bash_profile: &Path) -> &'static str {
+    if bash_profile.with_file_name(".bash_login").exists() {
+        "[ -f ~/.bash_login ] && . ~/.bash_login\n"
+    } else if bash_profile.with_file_name(".profile").exists() {
+        "[ -f ~/.profile ] && . ~/.profile\n"
+    } else {
+        ""
+    }
+}
+
 impl Shell {
     pub fn from_env() -> Result<Shell, ShellHookErr> {
         let path = non_empty_var("SHELL").ok_or(ShellHookErr::ShellUnset)?;
@@ -62,15 +72,19 @@ impl Shell {
     pub fn install(self, file: &Path) -> Result<bool, ShellHookErr> {
         let line = self.startup_line();
         let update_err = |source| ShellHookErr::Update { file: file.to_path_buf(), line, source };
-        let contents = match fs::read(file) {
-            Ok(contents) => contents,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        let (contents, is_new_file) = match fs::read(file) {
+            Ok(contents) => (contents, false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
             Err(e) => return Err(update_err(e)),
         };
         if String::from_utf8_lossy(&contents).lines().any(|existing| existing.contains("wf init")) {
             return Ok(false)
         }
         let separator = if contents.last().is_some_and(|&last| last != b'\n') { "\n" } else { "" };
+        let login_fallback = match self {
+            Shell::Bash if is_new_file => bash_login_fallback(file),
+            _ => "",
+        };
         if let Some(folder) = file.parent() {
             fs::create_dir_all(folder).map_err(update_err)?;
         }
@@ -78,7 +92,7 @@ impl Shell {
             .create(true)
             .append(true)
             .open(file)
-            .and_then(|mut opened| opened.write_all(format!("{separator}{line}\n").as_bytes()))
+            .and_then(|mut opened| opened.write_all(format!("{separator}{login_fallback}{line}\n").as_bytes()))
             .map_err(update_err)?;
         Ok(true)
     }

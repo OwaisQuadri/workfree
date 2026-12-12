@@ -49,11 +49,29 @@ say "Installed $BIN to $INSTALL_DIR/$BIN"
 
 # 4. PATH hint.
 case ":$PATH:" in
-    *":$INSTALL_DIR:"*) say "Done. Run '$BIN --help' to get started." ;;
+    *":$INSTALL_DIR:"*)
+        say "Done. Run '$BIN --help' to get started."
+        "$INSTALL_DIR/wf" init --install || say "Run 'wf init --help' to set up the shell hook by hand."
+        ;;
     *)
-        say "Done, but $INSTALL_DIR is not on your PATH. Add this to your shell config:"
-        printf '\n    export PATH="%s:$PATH"\n\n' "$INSTALL_DIR"
+        PATH_LINE="export PATH=\"$INSTALL_DIR:\$PATH\""
+        LOGIN_SHELL="${SHELL:-}"
+        case "${LOGIN_SHELL##*/}" in
+            zsh) HOOK_LINE='eval "$(wf init zsh)"' ;;
+            bash) HOOK_LINE='eval "$(wf init bash)"' ;;
+            fish)
+                PATH_LINE="fish_add_path \"$INSTALL_DIR\""
+                HOOK_LINE='wf init fish | source'
+                ;;
+            *) HOOK_LINE="" ;;
+        esac
+        if [ -n "$HOOK_LINE" ]; then
+            say "Done, but $INSTALL_DIR is not on your PATH. Add these two lines to your shell startup file, in this order:"
+            printf '\n    %s\n    %s\n\n' "$PATH_LINE" "$HOOK_LINE"
+        else
+            say "Done, but $INSTALL_DIR is not on your PATH. Add this line to your shell startup file:"
+            printf '\n    %s\n\n' "$PATH_LINE"
+            say "Then run 'wf init --help' to set up the shell hook."
+        fi
         ;;
 esac
-
-"$INSTALL_DIR/wf" init --install || say "Run 'wf init --help' to set up the shell hook by hand."
