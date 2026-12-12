@@ -1,4 +1,4 @@
-use std::{os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Command, Output}};
+use std::{ffi::OsStr, io::Write, os::unix::{ffi::OsStrExt, fs::PermissionsExt}, path::{Path, PathBuf}, process::{Command, Output}};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -267,12 +267,68 @@ fn offload_pushes_when_a_remote_name_cannot_hold_a_ref() -> TestResult {
     for remote in ["bad name", "x..y"] {
         s.git(&s.repo, &["config", &format!("remote.{remote}.url"), &s.origin.display().to_string()])?;
     }
+    let section = [&b"[remote \"caf\xe9\"]\n\turl = "[..], s.origin.as_os_str().as_bytes(), b"\n"].concat();
+    std::fs::OpenOptions::new().append(true).open(s.repo.join(".git/config"))?.write_all(&section)?;
     let feat = s.worktree("feat")?;
     let tip = s.commit_file(&feat, "f", "f")?;
     let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
     assert!(stderr.contains("· pushed to origin"), "{stderr}");
     assert_eq!(s.sha(&s.origin, "feat"), Some(tip));
     assert_eq!(s.sha(&s.repo, "refs/heads/feat"), None);
+    Ok(())
+}
+
+#[test]
+fn offload_pushes_to_the_exact_push_remote_name() -> TestResult {
+    let s = Scratch::new("exact-push-remote", true)?;
+    s.git(&s.root, &["init", "-q", "--bare", "-b", "main", "decoy.git"])?;
+    let decoy = s.root.join("decoy.git");
+    s.git(&s.repo, &["config", "remote.fork.url", &decoy.display().to_string()])?;
+    for (branch, remote, shown) in [("feat", &b"fork "[..], "fork "), ("dash", b"-dash", "-dash"), ("cafe", b"caf\xe9", "caf\u{FFFD}")] {
+        let bare = s.root.join(format!("{branch}.git"));
+        s.git(&s.root, &["init", "-q", "--bare", "-b", "main", &bare.display().to_string()])?;
+        let section = [&b"[remote \""[..], remote, b"\"]\n\turl = ", bare.as_os_str().as_bytes(), b"\n[branch \"", branch.as_bytes(), b"\"]\n\tpushRemote = \"", remote, b"\"\n"].concat();
+        std::fs::OpenOptions::new().append(true).open(s.repo.join(".git/config"))?.write_all(&section)?;
+        let wt = s.worktree(branch)?;
+        let tip = s.commit_file(&wt, branch, branch)?;
+        let (_, stderr) = s.wf(&["close", "-o", branch])?;
+        assert_eq!(stderr.lines().next(), Some(format!("wf: pushing {branch} to {shown}…").as_str()), "{stderr}");
+        assert!(stderr.contains(&format!("· pushed to {shown}")), "{stderr}");
+        assert_eq!(s.sha(&bare, branch), Some(tip));
+        assert_eq!(s.sha(&s.repo, &format!("refs/heads/{branch}")), None);
+    }
+    assert_eq!(s.git(&decoy, &["for-each-ref"])?, "");
+    Ok(())
+}
+
+#[test]
+fn offload_keeps_default_branch_of_a_remote_whose_name_is_not_utf8() -> TestResult {
+    let s = Scratch::new("non-utf8-head", true)?;
+    s.git(&s.repo, &["refs", "migrate", "--ref-format=reftable"])?;
+    let section = [&b"[remote \"caf\xe9\"]\n\turl = "[..], s.origin.as_os_str().as_bytes(), b"\n"].concat();
+    std::fs::OpenOptions::new().append(true).open(s.repo.join(".git/config"))?.write_all(&section)?;
+    let status = Command::new("git").current_dir(&s.repo).env("HOME", &s.root).env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("symbolic-ref").arg(OsStr::from_bytes(b"refs/remotes/caf\xe9/HEAD")).arg(OsStr::from_bytes(b"refs/remotes/caf\xe9/develop")).status()?;
+    assert!(status.success());
+    let develop = s.worktree("develop")?;
+    let tip = s.commit_file(&develop, "d", "d")?;
+    let (_, stderr) = s.wf(&["close", "-o", "develop"])?;
+    assert_eq!(stderr.lines().last(), Some("wf: kept branch develop: it is the default branch of caf\u{FFFD}"), "{stderr}");
+    assert_eq!(s.sha(&s.repo, "refs/heads/develop"), Some(tip));
+    assert_eq!(s.sha(&s.origin, "develop"), None);
+    Ok(())
+}
+
+#[test]
+fn offload_keeps_branch_when_a_remote_head_cannot_be_read() -> TestResult {
+    let s = Scratch::new("unreadable-head", true)?;
+    let feat = s.worktree("feat")?;
+    let tip = s.commit_file(&feat, "f", "f")?;
+    std::fs::write(s.repo.join(".git/refs/remotes/origin/HEAD"), "garbage\n")?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert_eq!(stderr.lines().last(), Some("wf: kept branch feat: git: fatal: No such ref: refs/remotes/origin/HEAD"), "{stderr}");
+    assert_eq!(s.sha(&s.repo, "refs/heads/feat"), Some(tip));
+    assert_eq!(s.sha(&s.origin, "feat"), None);
     Ok(())
 }
 

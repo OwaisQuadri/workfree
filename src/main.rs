@@ -290,8 +290,8 @@ fn main() -> ExitCode {
                     let mut saved: Vec<String> = closed.checkpoint.iter().map(|sha| format!("checkpoint {sha}")).collect();
                     saved.extend(closed.nested_checkpoints.iter().map(|nested| format!("{} checkpoint {} -> {}", nested.path.display(), nested.sha, nested.branch)));
                     let offloaded = match &closed.offload {
-                        Some(Offload::Deleted { remote, is_pushed: true } | Offload::Kept { pushed_to: Some(remote), .. }) => format!(" · pushed to {remote}"),
-                        Some(Offload::Deleted { remote, is_pushed: false }) => format!(" · already on {remote}"),
+                        Some(Offload::Deleted { remote, is_pushed: true } | Offload::Kept { pushed_to: Some(remote), .. }) => format!(" · pushed to {}", remote.display()),
+                        Some(Offload::Deleted { remote, is_pushed: false }) => format!(" · already on {}", remote.display()),
                         _ => String::new(),
                     };
                     let reclaimed = closed.storage.map(|storage| format!(" · {} reclaimed", format_bytes(storage.private.saturating_add_signed(closed.objects_freed)))).unwrap_or_default();

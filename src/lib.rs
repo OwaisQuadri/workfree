@@ -31,8 +31,8 @@ pub struct Closed {
 }
 
 pub enum Offload {
-    Deleted { remote: String, is_pushed: bool },
-    Kept { pushed_to: Option<String>, reason: KeptReason },
+    Deleted { remote: OsString, is_pushed: bool },
+    Kept { pushed_to: Option<OsString>, reason: KeptReason },
 }
 
 #[derive(Error, Debug)]
@@ -40,26 +40,26 @@ pub enum KeptReason {
     #[error("no upstream and no origin remote")]
     NoRemote,
 
-    #[error("it is the default branch of {0}")]
-    DefaultBranch(String),
+    #[error("it is the default branch of {}", .0.display())]
+    DefaultBranch(OsString),
 
     #[error("it is checked out in {}", .0.display())]
     CheckedOut(PathBuf),
 
-    #[error("{remote}/{branch} has commits that {branch} does not have")]
-    Diverged { remote: String, branch: String },
+    #[error("{}/{branch} has commits that {branch} does not have", .remote.display())]
+    Diverged { remote: OsString, branch: String },
 
-    #[error("could not push to {remote}: {reason}")]
-    PushFailed { remote: String, reason: String },
+    #[error("could not push to {}: {reason}", .remote.display())]
+    PushFailed { remote: OsString, reason: String },
 
-    #[error("talking to {0} took longer than 30 s")]
-    RemoteTimedOut(String),
+    #[error("talking to {} took longer than 30 s", .0.display())]
+    RemoteTimedOut(OsString),
 
-    #[error("pushed to {remote}, but could not delete it: {error}")]
-    DeleteAfterPushFailed { remote: String, error: Box<WorktreeErr> },
+    #[error("pushed to {}, but could not delete it: {error}", .remote.display())]
+    DeleteAfterPushFailed { remote: OsString, error: Box<WorktreeErr> },
 
-    #[error("{remote} already has it, but could not delete it: {error}")]
-    DeleteFailed { remote: String, error: Box<WorktreeErr> },
+    #[error("{} already has it, but could not delete it: {error}", .remote.display())]
+    DeleteFailed { remote: OsString, error: Box<WorktreeErr> },
 
     #[error(transparent)]
     Local(Box<WorktreeErr>),
@@ -604,21 +604,26 @@ impl Worktree {
         let branch_ref = format!("refs/heads/{branch}");
         let Ok(tip) = git(&self.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "rev-parse", "--verify", "-q", &format!("{branch_ref}^{{commit}}")])) else { return Ok(None) };
         let tip = String::from_utf8(tip).map_err(|_| WorktreeErr::DecodeError)?.trim_end().to_owned();
-        let kept = |pushed_to: Option<String>, reason: KeptReason| Ok(Some(Offload::Kept { pushed_to, reason }));
-        let Some(remote) = self.push_remote(&no_hooks, &branch_ref)? else { return kept(None, KeptReason::NoRemote) };
-        if let Some(default_remote) = self.default_branch_remote(&no_hooks, &remote, branch)? { return kept(None, KeptReason::DefaultBranch(default_remote)) }
-        let is_named_remote = ["url", "pushurl"].iter().any(|key| git(&self.path, &without_hooks(&no_hooks, &["config", "--get", &format!("remote.{remote}.{key}")])).is_ok());
-        let tracking_ref = is_named_remote.then(|| format!("refs/remotes/{remote}/{branch}"));
-        let is_tracked = tracking_ref.as_ref().is_some_and(|tracking_ref| git(&self.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", &tip, tracking_ref])).is_ok());
+        let kept = |pushed_to: Option<OsString>, reason: KeptReason| Ok(Some(Offload::Kept { pushed_to, reason }));
+        let remotes: Vec<OsString> = git(&self.path, &without_hooks(&no_hooks, &["remote"]))?
+            .split(|b| *b == b'\n').filter(|remote| !remote.is_empty()).map(|remote| OsStr::from_bytes(remote).to_owned()).collect();
+        let Some(remote) = self.push_remote(&no_hooks, &branch_ref, &remotes)? else { return kept(None, KeptReason::NoRemote) };
+        if let Some(default_remote) = self.default_branch_remote(&no_hooks, &remotes, &remote, branch)? { return kept(None, KeptReason::DefaultBranch(default_remote)) }
+        let tracking_ref = remotes.contains(&remote).then(|| remote_ref(&remote, branch));
+        let is_tracked = tracking_ref.as_deref().is_some_and(|tracking_ref| {
+            let mut merge_base = without_hooks(&no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", &tip]);
+            merge_base.push(tracking_ref);
+            git(&self.path, &merge_base).is_ok()
+        });
         let is_on_remote = is_tracked && {
-            progress(&format!("checking {remote}…"));
+            progress(&format!("checking {}…", remote.display()));
             match self.is_on_remote(&no_hooks, &remote, &branch_ref, &tip, deadline) {
                 Ok(is_on_remote) => is_on_remote,
                 Err(reason) => return kept(None, reason),
             }
         };
         if !is_on_remote {
-            progress(&format!("pushing {branch} to {remote}…"));
+            progress(&format!("pushing {branch} to {}…", remote.display()));
             if let Err(reason) = self.push_branch(&remote, branch, &tip, deadline) { return kept(None, reason) }
         }
         let pushed_to = (!is_on_remote).then(|| remote.clone());
@@ -632,35 +637,38 @@ impl Worktree {
         Ok(Some(Offload::Deleted { remote, is_pushed: !is_on_remote }))
     }
 
-    fn push_remote(&self, no_hooks: &[OsString], branch_ref: &str) -> Result<Option<String>, WorktreeErr> {
-        let remote = git(&self.path, &without_hooks(no_hooks, &["for-each-ref", "--format=%(push:remotename)", branch_ref]))?;
-        let remote = String::from_utf8(remote).map_err(|_| WorktreeErr::DecodeError)?.trim_end().to_owned();
-        if !remote.is_empty() && remote != "." { return Ok(Some(remote)) }
-        let is_origin_present = git(&self.path, &without_hooks(no_hooks, &["config", "--get", "remote.origin.url"])).is_ok();
-        Ok(is_origin_present.then(|| "origin".to_owned()))
+    fn push_remote(&self, no_hooks: &[OsString], branch_ref: &str, remotes: &[OsString]) -> Result<Option<OsString>, WorktreeErr> {
+        let out = git(&self.path, &without_hooks(no_hooks, &["for-each-ref", "--format=%(push:remotename)", branch_ref]))?;
+        let remote = out.strip_suffix(b"\n").unwrap_or(&out);
+        if !remote.is_empty() && remote != b"." { return Ok(Some(OsStr::from_bytes(remote).to_owned())) }
+        let origin = OsString::from("origin");
+        Ok(remotes.contains(&origin).then_some(origin))
     }
 
-    fn default_branch_remote(&self, no_hooks: &[OsString], push_remote: &str, branch: &str) -> Result<Option<String>, WorktreeErr> {
-        let remotes = git(&self.path, &without_hooks(no_hooks, &["remote"]))?;
-        let remotes = String::from_utf8(remotes).map_err(|_| WorktreeErr::DecodeError)?;
+    fn default_branch_remote(&self, no_hooks: &[OsString], remotes: &[OsString], push_remote: &OsStr, branch: &str) -> Result<Option<OsString>, WorktreeErr> {
         let mut is_any_head = false;
-        for remote in remotes.lines().filter(|remote| is_valid_ref_name_part(remote)) {
+        for remote in remotes {
+            let head_ref = remote_ref(remote, "HEAD");
+            let mut symbolic_ref = without_hooks(no_hooks, &["symbolic-ref", "-q"]);
+            symbolic_ref.push(&head_ref);
             let head = Command::new("git").current_dir(&self.path).env("WF_HOOK_OFF", "false").env_remove("GIT_CONFIG")
-                .args(without_hooks(no_hooks, &["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")]))
+                .args(symbolic_ref)
                 .output().map_err(|_| WorktreeErr::GitError)?;
             match head.status.code() {
                 Some(0) => is_any_head = true,
                 Some(1) => continue,
+                _ if matches!(git(&self.path, &[OsStr::new("check-ref-format"), &head_ref]), Err(WorktreeErr::GitFailed(_))) => continue,
                 _ => return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&head.stderr).trim().to_owned())),
             }
-            if head.stdout.trim_ascii_end() == format!("refs/remotes/{remote}/{branch}").as_bytes() { return Ok(Some(remote.to_owned())) }
+            let target = head.stdout.strip_suffix(b"\n").unwrap_or(&head.stdout);
+            if target == remote_ref(remote, branch).as_bytes() { return Ok(Some(remote.clone())) }
         }
         Ok((!is_any_head && (branch == "main" || branch == "master")).then(|| push_remote.to_owned()))
     }
 
-    fn is_on_remote(&self, no_hooks: &[OsString], remote: &str, branch_ref: &str, tip: &str, deadline: Instant) -> Result<bool, KeptReason> {
+    fn is_on_remote(&self, no_hooks: &[OsString], remote: &OsStr, branch_ref: &str, tip: &str, deadline: Instant) -> Result<bool, KeptReason> {
         let mut ls_remote = Command::new("git");
-        ls_remote.current_dir(&self.path).env_remove("GIT_CONFIG").args(no_hooks).args(["ls-remote", remote, branch_ref]);
+        ls_remote.current_dir(&self.path).env_remove("GIT_CONFIG").args(no_hooks).args(["ls-remote", "--"]).arg(remote).arg(branch_ref);
         let listed = match run_with_deadline(ls_remote, deadline.saturating_duration_since(Instant::now())) {
             Ok(listed) => listed,
             Err(RunErr::TimedOut) => return Err(KeptReason::RemoteTimedOut(remote.to_owned())),
@@ -671,9 +679,9 @@ impl Worktree {
         Ok(server_tip.is_some_and(|server_tip| git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", tip, &server_tip])).is_ok()))
     }
 
-    fn push_branch(&self, remote: &str, branch: &str, tip: &str, deadline: Instant) -> Result<(), KeptReason> {
+    fn push_branch(&self, remote: &OsStr, branch: &str, tip: &str, deadline: Instant) -> Result<(), KeptReason> {
         let mut push = Command::new("git");
-        push.current_dir(&self.path).env_remove("GIT_CONFIG").args(["push", "--porcelain", "--recurse-submodules=no", "--no-follow-tags", remote, &format!("{tip}:refs/heads/{branch}")]);
+        push.current_dir(&self.path).env_remove("GIT_CONFIG").args(["push", "--porcelain", "--recurse-submodules=no", "--no-follow-tags", "--"]).arg(remote).arg(format!("{tip}:refs/heads/{branch}"));
         let out = run_with_deadline(push, deadline.saturating_duration_since(Instant::now())).map_err(|e| match e {
             RunErr::TimedOut => KeptReason::RemoteTimedOut(remote.to_owned()),
             RunErr::Io(e) => KeptReason::PushFailed { remote: remote.to_owned(), reason: e.to_string() },
@@ -686,12 +694,18 @@ impl Worktree {
         Err(KeptReason::PushFailed { remote: remote.to_owned(), reason })
     }
 
-    fn delete_offloaded(&self, no_hooks: &[OsString], branch_ref: &str, tip: &str, tracking_ref: Option<&str>) -> Result<(), WorktreeErr> {
+    fn delete_offloaded(&self, no_hooks: &[OsString], branch_ref: &str, tip: &str, tracking_ref: Option<&OsStr>) -> Result<(), WorktreeErr> {
         let current = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", branch_ref]))?;
         if current.trim_ascii_end() != tip.as_bytes() { return Err(WorktreeErr::BranchMoved(branch_ref.to_owned())) }
-        let present_tracking_ref = tracking_ref.filter(|tracking_ref| git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", tracking_ref])).is_ok());
+        let present_tracking_ref = tracking_ref.filter(|tracking_ref| {
+            let mut rev_parse = without_hooks(no_hooks, &["rev-parse", "--verify", "-q"]);
+            rev_parse.push(tracking_ref);
+            git(&self.path, &rev_parse).is_ok()
+        });
         if let Some(tracking_ref) = present_tracking_ref {
-            git(&self.path, &without_hooks(no_hooks, &["update-ref", "-d", tracking_ref]))?;
+            let mut update_ref = without_hooks(no_hooks, &["update-ref", "-d"]);
+            update_ref.push(tracking_ref);
+            git(&self.path, &update_ref)?;
         }
         let branch = branch_ref.trim_start_matches("refs/heads/");
         git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "branch", "-D", branch]))?;
@@ -1211,10 +1225,12 @@ fn is_clone_unsupported(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV))
 }
 
-fn is_valid_ref_name_part(part: &str) -> bool {
-    part.split('/').all(|component| !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock"))
-        && !part.contains("..") && !part.contains("@{")
-        && !part.chars().any(|c| c.is_ascii_control() || " ~^:?*[\\".contains(c))
+fn remote_ref(remote: &OsStr, name: &str) -> OsString {
+    let mut remote_ref = OsString::from("refs/remotes/");
+    remote_ref.push(remote);
+    remote_ref.push("/");
+    remote_ref.push(name);
+    remote_ref
 }
 
 fn without_hooks<'a>(no_hooks: &'a [OsString], args: &[&'a str]) -> Vec<&'a OsStr> {
