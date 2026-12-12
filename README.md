@@ -11,10 +11,10 @@ Requires macOS with APFS, git 2.44 or newer, and Rust to build (the install scri
 ## Install
 
 ```zsh
-curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/rust-rewrite/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | sh
 ```
 
-The script puts `wf` in `~/.local/bin`. If that folder is not on your `PATH`, the script shows the line to add.
+The script puts `wf` in `~/.local/bin`. If that folder is not on your `PATH`, the script shows the line to add. To use another folder, set `WF_INSTALL_DIR`. To build another branch or tag, set `WF_REF`. From a clone, run `./install.sh` to build that checkout.
 
 Let `wf open`, `wf new --open` and `wf close` change the directory of your shell:
 

@@ -1,16 +1,8 @@
 #!/bin/sh
-# Install workfree (`wf`).
-#
-# From a clone:   ./install.sh
-# From the web:   curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/rust-rewrite/install.sh | sh
-#
-# Env vars:
-#   WF_INSTALL_DIR  where the binary goes   (default: ~/.local/bin)
-#   WF_REF          git branch/tag to build (default: rust-rewrite, only used when not run from a clone)
 set -eu
 
 REPO_URL="https://github.com/OwaisQuadri/workfree.git"
-REF="${WF_REF:-rust-rewrite}"
+REF="${WF_REF:-main}"
 INSTALL_DIR="${WF_INSTALL_DIR:-$HOME/.local/bin}"
 BIN="wf"
 
