@@ -79,7 +79,7 @@ enum RunErr {
 fn run_with_deadline(mut cmd: Command, deadline: Duration) -> Result<Output, RunErr> {
     let mut stdout = unlinked_temp_file()?;
     let mut stderr = unlinked_temp_file()?;
-    cmd.stdin(Stdio::null()).stdout(stdout.try_clone()?).stderr(stderr.try_clone()?).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never");
+    cmd.stdin(Stdio::null()).stdout(stdout.try_clone()?).stderr(stderr.try_clone()?).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("WF_HOOK_OFF", "false");
     // SAFETY: the closure runs in the forked child before exec and only calls setsid, which is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -684,7 +684,7 @@ impl Worktree {
         let objects = self.path.join(git_path(&self.path, "objects")?);
         let common = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--git-common-dir"]))?;
         let common = self.path.join(OsStr::from_bytes(common.trim_ascii_end()));
-        let listed = git(&self.path, &without_hooks(no_hooks, &["rev-list", "--objects", "--no-object-names", tip, "--not", "--all", "--reflog", "--indexed-objects"]))?;
+        let listed = git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "rev-list", "--objects", "--no-object-names", tip, "--not", "--all", "--reflog", "--indexed-objects"]))?;
         let candidates: HashMap<&[u8], (PathBuf, (i64, i64))> = listed.split(|b| *b == b'\n')
             .filter_map(|sha| {
                 let (fanout, rest) = sha.split_at_checked(2)?;
@@ -694,7 +694,7 @@ impl Worktree {
             })
             .collect();
         if candidates.is_empty() || is_index_locked(&common) { return Ok(()) }
-        let unreachable = git(&self.path, &without_hooks(no_hooks, &["prune", "--dry-run", "--expire=now"]))?;
+        let unreachable = git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "prune", "--dry-run", "--expire=now"]))?;
         for line in unreachable.split(|b| *b == b'\n') {
             let Some(space) = line.iter().position(|b| *b == b' ') else { continue };
             let (sha, kind) = (&line[..space], &line[space + 1..]);

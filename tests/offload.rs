@@ -313,10 +313,39 @@ fn offload_deletes_branch_server_already_has_without_pushing() -> TestResult {
     let server_before = s.sha(&s.origin, "feat");
     let marker = s.root.join("pre-push-ran");
     s.hook("pre-push", &format!("touch '{}'", marker.display()))?;
+    let config_marker = s.root.join("config-hook-ran");
+    s.git(&s.repo, &["config", "hook.log.event", "pre-push"])?;
+    s.git(&s.repo, &["config", "hook.log.command", &format!("touch '{}'", config_marker.display())])?;
     let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
-    assert!(!marker.exists() && !stderr.contains("pushing"), "{stderr}");
+    assert!(!marker.exists() && !config_marker.exists() && !stderr.contains("pushing"), "{stderr}");
     assert!(stderr.contains("wf: closed feat · already on origin"), "{stderr}");
     assert_eq!(s.sha(&s.origin, "feat"), server_before);
     assert_eq!((s.sha(&s.repo, "refs/heads/feat"), s.sha(&s.repo, "refs/remotes/origin/feat")), (None, None));
+    Ok(())
+}
+
+#[test]
+fn offload_cleanup_in_partial_clone_fetches_nothing_from_server() -> TestResult {
+    let s = Scratch::new("partial", true)?;
+    s.git(&s.origin, &["config", "uploadpack.allowFilter", "true"])?;
+    s.git(&s.repo, &["switch", "-q", "-c", "feat"])?;
+    s.commit_file(&s.repo, "old.txt", "old-content")?;
+    s.git(&s.repo, &["rm", "-q", "old.txt"])?;
+    s.git(&s.repo, &["commit", "-qm", "drop old"])?;
+    s.git(&s.repo, &["push", "-q", "origin", "feat"])?;
+    std::fs::remove_dir_all(&s.repo)?;
+    s.git(&s.root, &["clone", "-q", "--filter=tree:0", &format!("file://{}", s.origin.display()), "repo"])?;
+    s.git(&s.repo, &["config", "user.name", "a"])?;
+    s.git(&s.repo, &["config", "user.email", "a@b"])?;
+    let wt = s.root.join("feat");
+    s.git(&s.repo, &["worktree", "add", "-q", &wt.display().to_string(), "feat"])?;
+    let tip = s.commit_file(&wt, "b", "b")?;
+    let marker = s.root.join("upload-pack-ran");
+    s.git(&s.repo, &["config", "remote.origin.uploadpack", &format!("touch '{}'; git-upload-pack", marker.display())])?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert!(stderr.contains("· pushed to origin"), "{stderr}");
+    assert!(!marker.exists(), "{stderr}");
+    assert_eq!(s.sha(&s.origin, "feat"), Some(tip));
+    s.git(&s.repo, &["fsck", "--no-progress"])?;
     Ok(())
 }
