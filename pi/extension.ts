@@ -17,60 +17,156 @@ const parameters = Type.Object({
 
 const binaryName = "wf";
 const worktreeActions = new Set(["new", "open", "close"]);
-const commandWrappers = new Set(["env", "command", "sudo", "exec", "nohup", "time"]);
+const reservedWords = new Set(["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until"]);
+const commandWrappers = new Map<string, string[]>([
+  ["builtin", []],
+  ["command", []],
+  ["env", ["-u", "-C", "-S"]],
+  ["exec", ["-a"]],
+  ["nice", ["-n"]],
+  ["noglob", []],
+  ["nohup", []],
+  ["sudo", ["-u", "-g", "-C", "-D", "-h", "-p", "-U"]],
+  ["time", []],
+  ["timeout", ["-s", "-k"]],
+]);
+
+type Heredoc = { delimiter: string; isTabStripped: boolean };
 
 function isAssignment(word: string): boolean {
   return /^[A-Za-z_]\w*=/.test(word);
 }
 
-function simpleCommands(script: string): string[][] {
-  const commands: string[][] = [[]];
-  let word: string | undefined;
-  const endWord = () => {
-    if (word !== undefined) commands[commands.length - 1].push(word);
-    word = undefined;
-  };
-  const endCommand = () => {
-    endWord();
-    commands.push([]);
-  };
-  for (let index = 0; index < script.length; index++) {
-    const char = script[index];
-    if (char === "'") {
-      const close = script.indexOf("'", index + 1);
-      const end = close === -1 ? script.length : close;
-      word = (word ?? "") + script.slice(index + 1, end);
-      index = end;
-    } else if (char === '"') {
-      word ??= "";
-      for (index++; index < script.length && script[index] !== '"'; index++) {
-        if (script[index] === "\\") index++;
-        word += script[index] ?? "";
+function skipHeredoc(script: string, start: number, { delimiter, isTabStripped }: Heredoc): number {
+  let lineStart = start;
+  while (lineStart < script.length) {
+    const newline = script.indexOf("\n", lineStart);
+    const lineEnd = newline === -1 ? script.length : newline;
+    const line = script.slice(lineStart, lineEnd);
+    lineStart = lineEnd + 1;
+    if ((isTabStripped ? line.replace(/^\t+/, "") : line) === delimiter) break;
+  }
+  return lineStart;
+}
+
+function programWords(words: string[]): string[] {
+  let index = 0;
+  while (index < words.length) {
+    const wrapper = basename(words[index]);
+    const valueOptions = commandWrappers.get(wrapper);
+    if (isAssignment(words[index]) || reservedWords.has(words[index])) {
+      index++;
+    } else if (valueOptions !== undefined) {
+      index++;
+      while (index < words.length && (words[index].startsWith("-") || isAssignment(words[index]))) {
+        index += valueOptions.includes(words[index]) ? 2 : 1;
       }
-    } else if (char === "\\") {
-      index++;
-      if (index < script.length && script[index] !== "\n") word = (word ?? "") + script[index];
-    } else if (char === "$" && script[index + 1] === "(") {
-      endCommand();
-      index++;
-    } else if (";&|()`\n".includes(char)) {
-      endCommand();
-    } else if (/\s/.test(char)) {
-      endWord();
+      if (wrapper === "timeout") index++;
     } else {
-      word = (word ?? "") + char;
+      break;
     }
   }
-  endWord();
-  return commands.map((words) => {
-    let index = 0;
-    while (index < words.length && isAssignment(words[index])) index++;
-    while (index < words.length && commandWrappers.has(words[index])) {
-      index++;
-      while (index < words.length && (words[index].startsWith("-") || isAssignment(words[index]))) index++;
+  return words.slice(index);
+}
+
+function simpleCommands(script: string): string[][] {
+  const commands: string[][] = [];
+  const scan = (start: number, closer: string): number => {
+    let words: string[] = [];
+    let word: string | undefined;
+    let heredocs: Heredoc[] = [];
+    let depth = 0;
+    const endWord = () => {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+    };
+    const endCommand = () => {
+      endWord();
+      commands.push(words);
+      words = [];
+    };
+    let index = start;
+    for (; index < script.length; index++) {
+      const char = script[index];
+      if (char === closer && depth === 0) break;
+      if (char === "'") {
+        const close = script.indexOf("'", index + 1);
+        const end = close === -1 ? script.length : close;
+        word = (word ?? "") + script.slice(index + 1, end);
+        index = end;
+      } else if (char === '"') {
+        word ??= "";
+        for (index++; index < script.length && script[index] !== '"'; index++) {
+          if (script.startsWith("$(", index)) {
+            index = scan(index + 2, ")");
+          } else if (script[index] === "`") {
+            index = scan(index + 1, "`");
+          } else {
+            if (script[index] === "\\") index++;
+            word += script[index] ?? "";
+          }
+        }
+      } else if (char === "\\") {
+        index++;
+        if (index < script.length && script[index] !== "\n") word = (word ?? "") + script[index];
+      } else if (char === "$" && script[index + 1] === "(") {
+        word ??= "";
+        index = scan(index + 2, ")");
+      } else if (char === "`") {
+        word ??= "";
+        index = scan(index + 1, "`");
+      } else if (char === "#" && word === undefined) {
+        const newline = script.indexOf("\n", index);
+        index = (newline === -1 ? script.length : newline) - 1;
+      } else if (script.startsWith("<<<", index)) {
+        endWord();
+        index += 2;
+      } else if (script.startsWith("<<", index)) {
+        endWord();
+        index += 2;
+        const isTabStripped = script[index] === "-";
+        if (isTabStripped) index++;
+        while (script[index] === " " || script[index] === "\t") index++;
+        let delimiter = "";
+        for (; index < script.length && !/[\s;&|()<>]/.test(script[index]); index++) {
+          const quote = script[index];
+          if (quote === "'" || quote === '"') {
+            const close = script.indexOf(quote, index + 1);
+            const end = close === -1 ? script.length : close;
+            delimiter += script.slice(index + 1, end);
+            index = end;
+          } else {
+            if (quote === "\\") index++;
+            delimiter += script[index] ?? "";
+          }
+        }
+        heredocs.push({ delimiter, isTabStripped });
+        index--;
+      } else if (char === "\n") {
+        endCommand();
+        let next = index + 1;
+        for (const heredoc of heredocs) next = skipHeredoc(script, next, heredoc);
+        heredocs = [];
+        index = next - 1;
+      } else if (char === "(") {
+        if (closer === ")") depth++;
+        endCommand();
+      } else if (char === ")") {
+        if (depth > 0) depth--;
+        endCommand();
+      } else if (";&|".includes(char)) {
+        endCommand();
+      } else if (/\s/.test(char)) {
+        endWord();
+      } else {
+        word = (word ?? "") + char;
+      }
     }
-    return words.slice(index);
-  });
+    endCommand();
+    return index;
+  };
+  scan(0, "");
+  return commands.map(programWords);
 }
 
 function isWorktreeCall([program, ...args]: string[]): boolean {
@@ -114,7 +210,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     if (commands.some(isWorktreeCall)) {
       return { block: true, reason: `Use the ${toolName} tool for wf new, wf open and wf close. Run wf list and wf status in bash.` };
     }
-    if (commands.some(([program]) => program === binaryName) && isBuilt()) {
+    if (isBuilt()) {
       event.input.command = `PATH=${shellQuote(releaseDirectory)}:"$PATH"\n${event.input.command}`;
     }
   });

@@ -195,6 +195,25 @@ test("bash calls of wf new, open and close are blocked in any simple command and
     "ls; wf new",
     "true || wf open x",
     "ls | wf close x",
+    "{ wf close x; }",
+    "if true; then wf close x; fi",
+    "for b in a b; do wf close $b; done",
+    "while true; do wf close x; done",
+    "! wf close x",
+    'echo "$(wf close x)"',
+    'cd "$(wf open x)" && pwd',
+    'echo "`wf open x`"',
+    'echo "$( (cd /; true); wf close x)"',
+    "timeout 5 wf close x",
+    "timeout -s KILL 5 wf close x",
+    "nice -n 5 wf close x",
+    "sudo -u me wf close x",
+    "env -u FOO wf close x",
+    "/usr/bin/env wf close x",
+    "noglob wf close x",
+    "builtin wf close x",
+    "echo a#b; wf close x",
+    "cat <<EOF\nbody\nEOF\nwf close x",
   ]) {
     expect({ command, block: decide("bash", command).result }).toMatchObject({ command, block: { block: true } });
   }
@@ -212,13 +231,18 @@ test("bash commands that only mention wf new, open or close, and wf list and wf 
     "wf list",
     "wf status -a",
     "wf -d list",
+    "cat > notes.md <<'EOF'\nClose it with:\nwf close x\nEOF",
+    "git commit -F - <<EOF\npi: tidy\nwf close now offloads\nEOF",
+    "cat <<-\\END <<\"EOF\"\n\twf open x\n\tEND\nwf new\nEOF",
+    "cat <<<'wf close x'",
+    "ls # cleanup; wf close x",
   ]) {
     expect({ command, block: decide("bash", command).result }).toEqual({ command, block: undefined });
   }
   expect(decide("read", "wf close x").result).toBeUndefined();
 });
 
-test("bash commands that run wf get the package's release folder first on PATH after zsh reads .zshenv", () => {
+test("every bash command gets the package's release folder first on PATH after zsh reads .zshenv", () => {
   const decide = bashHook();
   const home = join(scratch, "zsh home");
   const stale = join(home, "stale bin");
@@ -230,8 +254,9 @@ test("bash commands that run wf get the package's release folder first on PATH a
   expect(result).toBeUndefined();
   const env = { ...process.env, HOME: home, ZDOTDIR: home };
   expect(execFileSync("/bin/zsh", ["-c", command], { encoding: "utf8", env })).toBe("package wf\n");
-  expect(decide("bash", "git status").command).toBe("git status");
-  expect(decide("bash", "echo wf").command).toBe("echo wf");
+  const compound = decide("bash", "if wf status; then echo ok; fi").command;
+  expect(execFileSync("/bin/zsh", ["-c", compound], { encoding: "utf8", env })).toBe("package wf\nok\n");
+  expect(decide("bash", "git status").command).toBe(`PATH='${releaseDirectory}':"$PATH"\ngit status`);
 });
 
 test("the tool runs the package's target/release/wf, puts its folder first on PATH, and fails without it", async () => {
