@@ -1,0 +1,116 @@
+use std::{fs::File, path::PathBuf, process::{Command, Output}, time::{Duration, Instant}};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+struct Scratch {
+    root: PathBuf,
+    repo: PathBuf,
+    worktree: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Res<Scratch> {
+        let root = std::env::temp_dir().join(format!("wf-test-storage-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("repo"))?;
+        let root = root.canonicalize()?;
+        let scratch = Scratch { repo: root.join("repo"), worktree: root.join("feature"), root };
+        scratch.git(&["init", "-q", "-b", "main"])?;
+        std::fs::write(scratch.repo.join("a"), "a")?;
+        scratch.git(&["add", "a"])?;
+        scratch.git(&["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "base"])?;
+        scratch.git(&["worktree", "add", "-q", "-b", "feature", &scratch.worktree.to_string_lossy()])?;
+        Ok(scratch)
+    }
+
+    fn git(&self, args: &[&str]) -> Res<()> {
+        let out = Command::new("git").current_dir(&self.repo).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG").args(args).output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into())
+        }
+        Ok(())
+    }
+
+    fn wf_list(&self, extra: &[&str]) -> Res<Output> {
+        let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&self.repo).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").env("WF_NO_AUTO_CLOSE", "1").arg("list").args(extra).output()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Ok(out)
+    }
+
+    fn cache_folder(&self) -> PathBuf {
+        self.root.join("Library/Caches/workfree")
+    }
+
+    fn cache_entry(&self) -> Option<serde_json::Value> {
+        let cache: serde_json::Value = serde_json::from_slice(&std::fs::read(self.cache_folder().join("WorktreeStorageCacheEntries.json")).ok()?).ok()?;
+        Some(cache[self.worktree.to_str()?].clone())
+    }
+
+    fn since_event_id(&self) -> Option<u64> {
+        self.cache_entry()?["since_event_id"].as_u64()
+    }
+
+    fn cached_private(&self) -> Option<u64> {
+        self.cache_entry()?["storage"]["private"].as_u64()
+    }
+
+    fn remove(&self) -> std::io::Result<()> {
+        std::fs::remove_dir_all(&self.root)
+    }
+}
+
+fn wait_for_helper_end(scratch: &Scratch) -> Res<()> {
+    File::open(scratch.cache_folder().join("refresh.lock"))?.lock()?;
+    Ok(())
+}
+
+#[test]
+fn list_after_history_wait_ends_starts_helper_that_moves_event_id_forward() -> TestResult {
+    let scratch = Scratch::new("timeout")?;
+    scratch.wf_list(&[])?;
+    let measured = scratch.since_event_id().ok_or("wf list did not cache the worktree")?;
+    scratch.wf_list(&["--history-wait-ms", "0"])?;
+    let started = Instant::now();
+    while scratch.since_event_id().is_none_or(|since| since <= measured) {
+        if started.elapsed() > Duration::from_secs(20) { return Err("the cache refresh helper did not update the cache".into()) }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_helper_end(&scratch)?;
+    Ok(scratch.remove()?)
+}
+
+#[test]
+fn list_after_change_prints_cached_size_and_helper_caches_new_size() -> TestResult {
+    let scratch = Scratch::new("changed")?;
+    let first = scratch.wf_list(&[])?;
+    assert!(!scratch.cache_folder().join("refresh.lock").exists());
+    let measured_at = scratch.since_event_id().ok_or("wf list did not cache the worktree")?;
+    let measured = scratch.cached_private().ok_or("wf list did not cache the worktree size")?;
+    std::fs::write(scratch.worktree.join("big"), vec![1u8; 1_000_000])?;
+    let started = Instant::now();
+    while unsafe { objc2_core_services::FSEventsGetCurrentEventId() } <= measured_at {
+        if started.elapsed() > Duration::from_secs(5) { return Err("no file system event after the write".into()) }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let second = scratch.wf_list(&["--history-wait-ms", "10000"])?;
+    assert_eq!(String::from_utf8_lossy(&second.stdout), String::from_utf8_lossy(&first.stdout));
+    while scratch.cached_private().is_none_or(|private| private <= measured) {
+        if started.elapsed() > Duration::from_secs(20) { return Err("the cache refresh helper did not cache the new size".into()) }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_helper_end(&scratch)?;
+    Ok(scratch.remove()?)
+}
+
+#[test]
+fn list_within_history_wait_starts_no_helper() -> TestResult {
+    let scratch = Scratch::new("no-timeout")?;
+    scratch.wf_list(&[])?;
+    let measured = scratch.since_event_id().ok_or("wf list did not cache the worktree")?;
+    scratch.wf_list(&["--history-wait-ms", "10000"])?;
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!scratch.cache_folder().join("refresh.lock").exists());
+    assert!(scratch.since_event_id().is_some_and(|since| since > measured));
+    Ok(scratch.remove()?)
+}
