@@ -379,6 +379,8 @@ impl Worktree {
 
     pub fn is_main(&self) -> bool { self.is_main }
 
+    pub fn is_locked(&self) -> bool { self.is_locked }
+
     pub fn xcslot_number(&self) -> Option<&str> {
         let slot = self.path.parent()?;
         let number = slot.file_name()?.to_str()?;
@@ -478,11 +480,14 @@ impl Worktree {
                 (format!("wf/{id}"), id)
             }
         };
-        let repo = self.path.file_name().ok_or(WorktreeErr::InvalidPath)?.to_string_lossy();
-        let parent = self.path.parent().ok_or(WorktreeErr::InvalidPath)?;
-        let target = parent.join(format!("{repo}.worktrees")).join(folder);
+        let target = self.worktrees_folder().ok_or(WorktreeErr::InvalidPath)?.join(folder);
         if target.exists() { return Err(WorktreeErr::TargetExists(target)) }
         Ok((branch, target))
+    }
+
+    pub fn worktrees_folder(&self) -> Option<PathBuf> {
+        let repo = self.path.file_name()?.to_string_lossy();
+        Some(self.path.parent()?.join(format!("{repo}.worktrees")))
     }
 
     pub fn add(&self, branch: &str, target: &Path, wts: &[Worktree]) -> Result<(Worktree, bool), WorktreeErr> {
