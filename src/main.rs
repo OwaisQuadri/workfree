@@ -2,10 +2,9 @@ mod commands;
 
 use commands::*;
 use std::process::ExitCode;
-use objc2_core_services::FSEventsGetCurrentEventId;
-use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
+use std::{collections::HashSet, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ Worktree, WorktreeErr, WorktreeStorage, WorktreeStorageCacheEntry, is_force_warning_on, is_valid, load_cache, save, volume_uuid };
+use workfree_rust::{ ReclaimRecord, Reclaimed, Worktree, WorktreeErr, is_force_warning_on, known_repositories, load_cache, measure_all, remember_repository, save };
 
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -44,6 +43,126 @@ fn format_path(path: &Path) -> String {
     }
 }
 
+fn format_date(unix_seconds: u64) -> String {
+    let time = libc::time_t::try_from(unix_seconds).unwrap_or(libc::time_t::MAX);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() { return unix_seconds.to_string() }
+    format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+}
+
+fn support_file(name: &str) -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join("Library/Application Support/workfree").join(name))
+}
+
+fn main_checkout(wts: &[Worktree]) -> Option<PathBuf> {
+    let main = wts.iter().find(|wt| wt.is_main())?;
+    Some(main.path.canonicalize().unwrap_or_else(|_| main.path.clone()))
+}
+
+fn remember(wts: &[Worktree]) {
+    if let Some(repo) = main_checkout(wts) && let Some(file) = support_file("repositories") {
+        let _ = remember_repository(&file, &repo);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Saved {
+    count: usize,
+    allocated: u64,
+    saved: u64,
+}
+
+fn saved_line(saved: Saved) -> String {
+    let noun = if saved.count == 1 { "worktree" } else { "worktrees" };
+    let percent = (saved.saved as u128 * 100 + saved.allocated as u128 / 2) / (saved.allocated as u128).max(1);
+    format!("{} {noun} · {} allocated · {} saved by copy-on-write ({percent}%)", saved.count, format_bytes(saved.allocated), format_bytes(saved.saved))
+}
+
+fn reclaimed_line(reclaimed: Option<Reclaimed>) -> String {
+    match reclaimed {
+        Some(reclaimed) if reclaimed.count > 0 => {
+            let noun = if reclaimed.count == 1 { "worktree" } else { "worktrees" };
+            format!("{} {noun} closed since {} · {} reclaimed", reclaimed.count, format_date(reclaimed.since), format_bytes(reclaimed.freed))
+        }
+        _ => "no worktrees closed yet".to_owned(),
+    }
+}
+
+fn status(is_all: bool) -> Result<(), WorktreeErr> {
+    let cwd = std::env::current_dir().map_err(|_| WorktreeErr::InvalidPath)?;
+    let current = Worktree::list(Some(&cwd)).and_then(|wts| {
+        remember(&wts);
+        let repo = main_checkout(&wts).ok_or(WorktreeErr::NotGitRepo)?;
+        Ok((repo, wts))
+    });
+    let ledger = support_file("reclaimed.jsonl");
+    let reclaimed = ledger.as_deref().map(ReclaimRecord::reclaimed_by_repo).transpose().unwrap_or_else(|e| {
+        eprintln!("wf: warning: {e}");
+        None
+    }).unwrap_or_default();
+    let mut repos: Vec<(PathBuf, Vec<Worktree>)> = Vec::new();
+    if is_all {
+        let mut candidates: Vec<PathBuf> = reclaimed.keys().cloned().collect();
+        candidates.extend(load_cache().into_keys());
+        candidates.extend(support_file("repositories").map(|file| known_repositories(&file)).unwrap_or_default());
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        if let Ok((repo, wts)) = current {
+            seen.extend(wts.iter().map(|wt| wt.path.clone()));
+            repos.push((repo, wts));
+        }
+        for candidate in candidates {
+            if seen.contains(&candidate) || !candidate.is_dir() { continue }
+            let Ok(wts) = Worktree::list(Some(&candidate)) else { continue };
+            seen.insert(candidate);
+            seen.extend(wts.iter().map(|wt| wt.path.clone()));
+            let Some(repo) = main_checkout(&wts) else { continue };
+            if repos.iter().any(|(known, _)| *known == repo) { continue }
+            repos.push((repo, wts));
+        }
+        repos.sort_by(|a, b| a.0.cmp(&b.0));
+    } else {
+        repos.push(current?);
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut linked: Vec<Worktree> = Vec::new();
+    let mut owners: Vec<usize> = Vec::new();
+    for (index, (repo, wts)) in repos.into_iter().enumerate() {
+        paths.push(repo);
+        for wt in wts.into_iter().filter(|wt| !wt.is_main() && wt.path.exists()) {
+            linked.push(wt);
+            owners.push(index);
+        }
+    }
+    let mut saved = vec![Saved::default(); paths.len()];
+    for (storage, &owner) in measure_all(&linked).into_iter().zip(&owners) {
+        saved[owner].count += 1;
+        match storage {
+            Ok(storage) => {
+                saved[owner].allocated += storage.allocated;
+                saved[owner].saved += storage.storage_saved();
+            }
+            Err(e) => eprintln!("wf: {}", match e.source() { Some(source) => format!("{e}: {source}"), None => e.to_string() }),
+        }
+    }
+
+    if let (false, [repo], [saved]) = (is_all, paths.as_slice(), saved.as_slice()) {
+        println!("{}", saved_line(*saved));
+        println!("{}", reclaimed_line(reclaimed.get(repo).copied()));
+        return Ok(())
+    }
+    for (repo, saved) in paths.iter().zip(&saved) {
+        let freed = reclaimed.get(repo).map_or(0, |reclaimed| reclaimed.freed);
+        println!("{} · {} · {} reclaimed", format_path(repo), saved_line(*saved), format_bytes(freed));
+    }
+    if !paths.is_empty() { println!() }
+    let total_saved = saved.iter().fold(Saved::default(), |total, saved| Saved { count: total.count + saved.count, allocated: total.allocated + saved.allocated, saved: total.saved + saved.saved });
+    let total_reclaimed = reclaimed.values().copied().reduce(|total, reclaimed| Reclaimed { count: total.count + reclaimed.count, freed: total.freed + reclaimed.freed, since: total.since.min(reclaimed.since) });
+    println!("{}", saved_line(total_saved));
+    println!("{}", reclaimed_line(total_reclaimed));
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut code = ExitCode::SUCCESS;
     // scratch
@@ -57,46 +176,25 @@ fn main() -> ExitCode {
 
     match &cli.command {
 
-        Command::Status => {
-            println!("just like git status!")
+        Command::Status { is_all } => {
+            if let Err(e) = status(*is_all) {
+                eprintln!("wf: {e}");
+                code = ExitCode::FAILURE;
+            }
         }
 
         Command::List { path } => {
             match Worktree::list(path.as_deref().map(Path::new)) {
                 Ok(wts) => {
-                    let cached_storage: HashMap<PathBuf, WorktreeStorageCacheEntry> = load_cache();
-                    let wts_storage_used: Vec<(Result<WorktreeStorage, WorktreeErr>, Option<WorktreeStorageCacheEntry>)> = std::thread::scope(|s| {
-                        let cache = &cached_storage;
-                        let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || {
-                            let p = &w.path;
-                            if let Some(cached) = cache.get(p) && is_valid(p, cached) {
-                                (Ok(cached.storage), None)
-                            } else {
-                                let event_id = unsafe {
-                                    FSEventsGetCurrentEventId()
-                                };
-                                let storage_result = w.storage_used();
-                                let entry =  match (&storage_result, volume_uuid(p)) {
-                                    (Ok(storage), Some(uuid)) => Some(WorktreeStorageCacheEntry{
-                                        since_event_id: event_id,
-                                        cached_at: SystemTime::now(),
-                                        storage: *storage,
-                                        db_uuid: uuid
-                                    }),
-                                    _ => None
-                                };
-                                (storage_result, entry)
-                            }
-                        })).collect();
-                        handles.into_iter().map(|h| h.join().unwrap()).collect()
-                    });
+                    remember(&wts);
+                    let wts_storage_used = measure_all(&wts);
 
                     let mut row_items: Vec<[String; 5]> = Vec::new();
                     let mut errors: Vec<String> = Vec::new();
                     let (mut total_allocated, mut total_saved) = (0u64, 0u64);
                     let cwd = std::env::current_dir().ok();
                     let current = cwd.as_deref().and_then(|dir| Worktree::containing(&wts, dir));
-                    for (wt, (storage, _)) in wts.iter().zip(&wts_storage_used) {
+                    for (wt, storage) in wts.iter().zip(&wts_storage_used) {
                         if !wt.path.exists() { continue }
                         let is_current = current.is_some_and(|c| c.path == wt.path);
                         let mut branch = String::new();
@@ -135,13 +233,6 @@ fn main() -> ExitCode {
                     for error in &errors {
                         eprintln!("wf: {error}");
                     }
-                    let mut cache = cached_storage;
-                    for (wt, (_, entry)) in wts.iter().zip(wts_storage_used) {
-                        if let Some(entry) = entry {
-                            cache.insert(wt.path.clone(), entry);
-                        }
-                    }
-                    save(&cache);
                 },
                 Err(e) => {
                     eprintln!("wf: {e}");
@@ -156,6 +247,9 @@ fn main() -> ExitCode {
                 .and_then(|cwd| Worktree::create(&cwd, name.as_deref()));
             match created {
                 Ok((wt, is_cloned)) => {
+                    if let Ok(wts) = Worktree::list(Some(&wt.path)) {
+                        remember(&wts);
+                    }
                     if !is_cloned {
                         eprintln!("wf: warning: this disk cannot make copy-on-write clones; the new worktree uses full disk space");
                     }
@@ -186,17 +280,30 @@ fn main() -> ExitCode {
                     };
                     let name = target.name();
                     let return_dir = Worktree::containing(&wts, &cwd).is_some_and(|wt| wt.path == target.path).then(|| main.path.clone());
+                    let repo = main_checkout(&wts).ok_or(WorktreeErr::NotGitRepo)?;
                     let closed = target.close(&wts, *is_forced)?;
-                    Ok((name, closed, return_dir))
+                    Ok((name, closed, return_dir, repo, target.path.clone(), target.branch.clone()))
                 });
             match closed {
-                Ok((name, closed, return_dir)) => {
+                Ok((name, closed, return_dir, repo, path, branch)) => {
                     let mut saved: Vec<String> = closed.checkpoint.iter().map(|sha| format!("checkpoint {sha}")).collect();
                     saved.extend(closed.nested_checkpoints.iter().map(|nested| format!("{} checkpoint {} -> {}", nested.path.display(), nested.sha, nested.branch)));
+                    let reclaimed = closed.storage.map(|storage| format!(" · {} reclaimed", format_bytes(storage.private))).unwrap_or_default();
                     if saved.is_empty() {
-                        eprintln!("wf: closed {name}");
+                        eprintln!("wf: closed {name}{reclaimed}");
                     } else {
-                        eprintln!("wf: closed {name} ({})", saved.join("; "));
+                        eprintln!("wf: closed {name} ({}){reclaimed}", saved.join("; "));
+                    }
+                    let mut cache = load_cache();
+                    if cache.remove(&path).is_some() {
+                        save(&cache);
+                    }
+                    if let Some(storage) = closed.storage && let Some(ledger) = support_file("reclaimed.jsonl") {
+                        let closed_at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+                        let record = ReclaimRecord { closed_at, repo, path, branch, freed: storage.private, allocated: storage.allocated, is_forced: *is_forced };
+                        if let Err(e) = record.append(&ledger) {
+                            eprintln!("wf: warning: {e}");
+                        }
                     }
                     if let Some(dir) = return_dir {
                         println!("{}", dir.display());

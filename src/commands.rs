@@ -16,7 +16,10 @@ pub struct Cli {
 pub enum Command {
     /// How much storage is actively being saved by CoW and how much has been reclaimed over all
     /// time.
-    Status,
+    Status {
+        #[arg(short = 'a', long = "all", help = "cover every repository instead of the current one")]
+        is_all: bool
+    },
     /// List the worktrees and their size(s)
     List {
         /// specify a path to a working directory to resolve all worktrees in the repository

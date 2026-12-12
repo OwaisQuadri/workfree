@@ -6,7 +6,7 @@ use std::fs::FileType;
 use dispatch2::DispatchQueue;
 use libc::{c_void, uuid_t};
 use objc2_core_foundation::{CFArray, CFString};
-use objc2_core_services::{ConstFSEventStreamRef, FSEventStreamContext, FSEventStreamCreate, FSEventStreamEventFlags, FSEventStreamEventId, FSEventStreamInvalidate, FSEventStreamRelease, FSEventStreamSetDispatchQueue, FSEventStreamStart, FSEventStreamStop, kFSEventStreamCreateFlagNone, kFSEventStreamEventFlagHistoryDone};
+use objc2_core_services::{FSEventsGetCurrentEventId, ConstFSEventStreamRef, FSEventStreamContext, FSEventStreamCreate, FSEventStreamEventFlags, FSEventStreamEventId, FSEventStreamInvalidate, FSEventStreamRelease, FSEventStreamSetDispatchQueue, FSEventStreamStart, FSEventStreamStop, kFSEventStreamCreateFlagNone, kFSEventStreamEventFlagHistoryDone};
 use serde::{Deserialize, Serialize};
 use std::{ptr::NonNull, fs::metadata, os::unix::fs::{MetadataExt, PermissionsExt}, time::SystemTime};
 
@@ -25,6 +25,7 @@ pub struct Worktree {
 pub struct Closed {
     pub checkpoint: Option<String>,
     pub nested_checkpoints: Vec<NestedCheckpoint>,
+    pub storage: Option<WorktreeStorage>,
 }
 
 pub struct NestedCheckpoint {
@@ -433,8 +434,9 @@ impl Worktree {
             return Err(WorktreeErr::ContainsWorktree { path: self.path.clone(), inner: inner.clone() })
         }
         if is_forced {
+            let storage = self.storage_used().ok();
             self.remove(main)?;
-            return Ok(Closed { checkpoint: None, nested_checkpoints: Vec::new() })
+            return Ok(Closed { checkpoint: None, nested_checkpoints: Vec::new(), storage })
         }
         if let Some(first) = folders.first() {
             return Err(WorktreeErr::NestedRepository { path: self.path.clone(), nested: first.clone() })
@@ -476,11 +478,12 @@ impl Worktree {
             git(&self.path, &without_hooks(&no_hooks, &["update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), &checkpoint.commit, checkpoint.head.as_deref().unwrap_or("")]))?;
             short_sha(&self.path, &no_hooks, &checkpoint.commit)
         }).transpose()?;
+        let storage = self.storage_used().ok();
         self.remove(main).map_err(|e| match &checkpoint {
             Some(sha) => WorktreeErr::RemoveAfterCheckpoint { sha: sha.clone(), source: Box::new(e) },
             None => e,
         })?;
-        Ok(Closed { checkpoint, nested_checkpoints })
+        Ok(Closed { checkpoint, nested_checkpoints, storage })
     }
 
     fn plan_nested_checkpoint(&self, main: &Worktree, dir: &Path) -> Result<NestedCheckpointPlan, WorktreeErr> {
@@ -1320,6 +1323,133 @@ pub fn save(cache: &HashMap<PathBuf, WorktreeStorageCacheEntry>) {
     })
 }
 
+pub fn measure_all(wts: &[Worktree]) -> Vec<Result<WorktreeStorage, WorktreeErr>> {
+    let mut cache = load_cache();
+    let measured: Vec<(Result<WorktreeStorage, WorktreeErr>, Option<WorktreeStorageCacheEntry>)> = std::thread::scope(|s| {
+        let cache = &cache;
+        let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || {
+            let p = &w.path;
+            if let Some(cached) = cache.get(p) && is_valid(p, cached) {
+                (Ok(cached.storage), None)
+            } else {
+                let event_id = unsafe {
+                    FSEventsGetCurrentEventId()
+                };
+                let storage_result = w.storage_used();
+                let entry =  match (&storage_result, volume_uuid(p)) {
+                    (Ok(storage), Some(uuid)) => Some(WorktreeStorageCacheEntry{
+                        since_event_id: event_id,
+                        cached_at: SystemTime::now(),
+                        storage: *storage,
+                        db_uuid: uuid
+                    }),
+                    _ => None
+                };
+                (storage_result, entry)
+            }
+        })).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    let mut storages = Vec::with_capacity(measured.len());
+    for (wt, (storage, entry)) in wts.iter().zip(measured) {
+        if let Some(entry) = entry {
+            cache.insert(wt.path.clone(), entry);
+        }
+        storages.push(storage);
+    }
+    save(&cache);
+    storages
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ReclaimRecord {
+    pub closed_at: u64,
+    pub repo: PathBuf,
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub freed: u64,
+    pub allocated: u64,
+    pub is_forced: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Reclaimed {
+    pub count: usize,
+    pub freed: u64,
+    pub since: u64,
+}
+
+#[derive(Error, Debug)]
+pub enum LedgerErr {
+    #[error("could not write {}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("could not read {}: {source}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("could not encode the reclaimed record: {0}")]
+    Encode(#[from] serde_json::Error),
+}
+
+impl ReclaimRecord {
+    pub fn append(&self, ledger: &Path) -> Result<(), LedgerErr> {
+        let mut line = serde_json::to_vec(self)?;
+        line.push(b'\n');
+        let write_failed = |source: std::io::Error| LedgerErr::Write { path: ledger.to_path_buf(), source };
+        if let Some(folder) = ledger.parent() {
+            create_dir_all(folder).map_err(write_failed)?;
+        }
+        std::fs::OpenOptions::new().append(true).create(true).open(ledger)
+            .and_then(|mut file| file.write_all(&line))
+            .map_err(write_failed)
+    }
+
+    pub fn reclaimed_by_repo(ledger: &Path) -> Result<HashMap<PathBuf, Reclaimed>, LedgerErr> {
+        let bytes = match std::fs::read(ledger) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(source) => return Err(LedgerErr::Read { path: ledger.to_path_buf(), source }),
+        };
+        let mut by_repo: HashMap<PathBuf, Reclaimed> = HashMap::new();
+        for record in bytes.split(|b| *b == b'\n').filter_map(|line| serde_json::from_slice::<ReclaimRecord>(line).ok()) {
+            let repo = record.repo.canonicalize().unwrap_or(record.repo);
+            let reclaimed = by_repo.entry(repo).or_insert(Reclaimed { count: 0, freed: 0, since: record.closed_at });
+            reclaimed.count += 1;
+            reclaimed.freed += record.freed;
+            reclaimed.since = reclaimed.since.min(record.closed_at);
+        }
+        Ok(by_repo)
+    }
+}
+
+pub fn known_repositories(file: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
+    let mut seen = HashSet::new();
+    bytes.split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| PathBuf::from(OsStr::from_bytes(line)))
+        .filter(|repo| seen.insert(repo.clone()))
+        .collect()
+}
+
+pub fn remember_repository(file: &Path, repo: &Path) -> std::io::Result<()> {
+    if known_repositories(file).iter().any(|known| known == repo) { return Ok(()) }
+    if let Some(folder) = file.parent() {
+        create_dir_all(folder)?;
+    }
+    let mut line = repo.as_os_str().as_bytes().to_vec();
+    line.push(b'\n');
+    std::fs::OpenOptions::new().append(true).create(true).open(file)?.write_all(&line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1672,6 +1802,58 @@ mod tests {
         let wts = Worktree::list(Some(repo))?;
         let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
         wt.close(&wts, is_forced).map(|closed| closed.checkpoint)
+    }
+
+    #[test]
+    fn close_returns_storage_measured_before_removal() -> TestResult {
+        let (repo, checkpointed) = feat_worktree("close-storage")?;
+        std::fs::write(checkpointed.join("new"), vec![1u8; 8192])?;
+        let (forced, _) = Worktree::create(&repo, Some("forced"))?;
+        std::fs::write(forced.path.join("new"), vec![1u8; 16384])?;
+        for (path, is_forced) in [(checkpointed, false), (forced.path, true)] {
+            let wts = Worktree::list(Some(&repo))?;
+            let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
+            let before = wt.storage_used()?;
+            let closed = wt.close(&wts, is_forced)?;
+            assert!(!path.exists());
+            assert_eq!(closed.storage.map(|storage| (storage.allocated, storage.private)), Some((before.allocated, before.private)));
+        }
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn storage_saved_is_allocated_minus_private_for_partly_rewritten_clone() -> TestResult {
+        let root = std::env::temp_dir().join(format!("wf-test-clone-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        create_dir_all(root.join("wt"))?;
+        std::fs::write(root.join("source"), vec![7u8; 1 << 20])?;
+        clone_file(&root.join("source"), &root.join("wt/clone"))?;
+        let mut clone = std::fs::OpenOptions::new().write(true).open(root.join("wt/clone"))?;
+        clone.write_all(&[9u8; 64 << 10])?;
+        clone.sync_all()?;
+        let storage = Worktree::new(root.join("wt"), None, false, false).storage_used()?;
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!((storage.allocated, storage.private, storage.storage_saved()), (1 << 20, 64 << 10, (1 << 20) - (64 << 10)));
+        Ok(())
+    }
+
+    #[test]
+    fn reclaimed_by_repo_totals_each_repository_and_skips_malformed_lines() -> TestResult {
+        let root = std::env::temp_dir().join(format!("wf-test-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ledger = root.join("workfree/reclaimed.jsonl");
+        let record = |repo: &str, closed_at: u64, freed: u64| ReclaimRecord { closed_at, repo: PathBuf::from(repo), path: Path::new(repo).join("feat"), branch: Some("feat".to_owned()), freed, allocated: freed * 4, is_forced: false };
+        record("/nonexistent/a", 20, 100).append(&ledger)?;
+        std::fs::OpenOptions::new().append(true).open(&ledger)?.write_all(b"{\"closed_at\": oops\n\xff\n")?;
+        record("/nonexistent/a", 10, 50).append(&ledger)?;
+        record("/nonexistent/b", 30, 7).append(&ledger)?;
+        let by_repo = ReclaimRecord::reclaimed_by_repo(&ledger)?;
+        std::fs::remove_dir_all(&root)?;
+        let totals = |repo: &str| by_repo.get(Path::new(repo)).map(|reclaimed| (reclaimed.count, reclaimed.freed, reclaimed.since));
+        assert_eq!(by_repo.len(), 2);
+        assert_eq!(totals("/nonexistent/a"), Some((2, 150, 10)));
+        assert_eq!(totals("/nonexistent/b"), Some((1, 7, 30)));
+        Ok(())
     }
 
     #[test]

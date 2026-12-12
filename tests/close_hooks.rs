@@ -35,7 +35,7 @@ fn close_ignores_git_config_env_when_turning_off_hooks() -> TestResult {
     let empty_config = root.join("empty-config");
     std::fs::write(&empty_config, "")?;
     std::fs::write(wt.join("a"), "edited")?;
-    let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&wt).env("GIT_CONFIG", &empty_config).arg("close").output()?;
+    let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&wt).env("GIT_CONFIG", &empty_config).env("HOME", &root).arg("close").output()?;
     let is_success = out.status.success();
     let is_log_present = log.exists();
     let shown = git(&repo, &["show", "feat:a"]);
