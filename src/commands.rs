@@ -40,7 +40,7 @@ pub enum Command {
         id: Option<String>,
         #[arg(short = 'f', long = "force", help = "discard uncommitted changes instead of committing a checkpoint. Set `git config wf.forceWarning false` to hide the warning that --force deletes uncommitted work.")]
         is_forced: bool,
-        #[arg(short = 'o', long = "offload", help = "push the branch to its remote, then delete it locally and free its objects. Never pushes the default branch.")]
+        #[arg(short = 'o', long = "offload", help = "push the branch to its remote, then delete it locally. Never pushes the default branch.")]
         is_offloading: bool
     },
     /// cd into an existing worktree checkout

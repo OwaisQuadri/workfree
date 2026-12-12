@@ -11,7 +11,7 @@ const parameters = Type.Object({
   action: StringEnum(["new", "open", "close"] as const),
   name: Type.Optional(Type.String({ description: "new: branch name. open and close: branch or folder name." })),
   repo: Type.Optional(Type.String({ description: "Absolute path inside the repository. Default: the session directory." })),
-  offload: Type.Optional(Type.Boolean({ description: "close only: push the branch, delete it locally and free its objects." })),
+  offload: Type.Optional(Type.Boolean({ description: "close only: push the branch and delete it locally." })),
   force: Type.Optional(Type.Boolean({ description: "close only: discard uncommitted work. The user must approve." })),
 });
 

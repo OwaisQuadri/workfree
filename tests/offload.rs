@@ -91,8 +91,8 @@ fn offload_pushes_checkpoint_and_deletes_branch_tracking_ref_and_config() -> Tes
     std::fs::write(wt.join("a"), "edited")?;
     let (out, stderr) = s.wf(&["close", "-o", "feat"])?;
     let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines[..2], ["wf: pushing feat to origin…", "wf: freeing space…"], "{stderr}");
-    assert!(lines.len() == 3 && lines[2].starts_with("wf: closed feat (checkpoint ") && lines[2].contains(") · pushed to origin · "), "{stderr}");
+    assert_eq!(lines[0], "wf: pushing feat to origin…", "{stderr}");
+    assert!(lines.len() == 2 && lines[1].starts_with("wf: closed feat (checkpoint ") && lines[1].contains(") · pushed to origin · "), "{stderr}");
     assert!(out.stdout.is_empty());
     assert_eq!(s.git(&s.origin, &["log", "-1", "--format=%B", "feat"])?, "wf: checkpoint");
     assert_eq!(s.git(&s.origin, &["show", "feat:a"])?, "edited");
@@ -233,46 +233,27 @@ fn offload_runs_pre_push_hook_and_keeps_branch_it_rejects() -> TestResult {
 }
 
 #[test]
-fn offload_frees_checkpoint_trees_and_blobs_that_nothing_else_reaches() -> TestResult {
-    let s = Scratch::new("free", true)?;
+fn offload_deletes_no_object_that_another_worktree_shares() -> TestResult {
+    let s = Scratch::new("shared", true)?;
     s.git(&s.repo, &["switch", "-q", "-c", "side"])?;
-    s.commit_file(&s.repo, "side.txt", "side-content")?;
+    s.commit_file(&s.repo, "shared.txt", "shared-content")?;
     s.git(&s.repo, &["switch", "-q", "main"])?;
-    std::fs::write(s.repo.join("stash.txt"), "stash-content")?;
-    s.git(&s.repo, &["stash", "-q", "-u"])?;
     let other = s.worktree("other")?;
-    std::fs::write(other.join("index.txt"), "index-content")?;
-    s.git(&other, &["add", "index.txt"])?;
+    std::fs::write(other.join("shared.txt"), "shared-content")?;
+    s.git(&other, &["stash", "-q", "-u"])?;
     let wt = s.worktree("feat")?;
-    let files = [("unique.txt", "unique-content"), ("side.txt", "side-content"), ("stash.txt", "stash-content"), ("index.txt", "index-content")];
-    let mut blobs = Vec::new();
-    for (name, content) in files {
-        std::fs::write(wt.join(name), content)?;
-        blobs.push(s.git(&wt, &["hash-object", name])?);
-    }
-    s.git(&s.repo, &["commit-graph", "write", "--reachable"])?;
-    s.wf(&["close", "-o", "feat"])?;
-    let commit = s.git(&s.origin, &["rev-parse", "feat"])?;
-    let tree = s.git(&s.origin, &["rev-parse", "feat^{tree}"])?;
-    assert!(s.is_present(&commit));
-    assert!(!s.is_present(&tree) && !s.is_present(&blobs[0]));
-    assert!(blobs[1..].iter().all(|blob| s.is_present(blob)));
-    s.git(&s.repo, &["fsck", "--no-progress"])?;
-    s.git(&s.repo, &["commit-graph", "verify", "--no-progress"])?;
-    Ok(())
-}
-
-#[test]
-fn offload_frees_nothing_while_another_worktree_holds_index_lock() -> TestResult {
-    let s = Scratch::new("lock", true)?;
-    s.worktree("other")?;
-    let wt = s.worktree("feat")?;
+    std::fs::write(wt.join("shared.txt"), "shared-content")?;
     std::fs::write(wt.join("unique.txt"), "unique-content")?;
-    let blob = s.git(&wt, &["hash-object", "unique.txt"])?;
-    std::fs::write(s.repo.join(".git/worktrees/other/index.lock"), "")?;
+    let unique = s.git(&wt, &["hash-object", "unique.txt"])?;
     s.wf(&["close", "-o", "feat"])?;
-    assert!(s.sha(&s.origin, "feat").is_some());
-    assert!(s.is_present(&blob));
+    let tree = s.git(&s.origin, &["rev-parse", "feat^{tree}"])?;
+    assert_eq!(s.sha(&s.repo, "refs/heads/feat"), None);
+    s.git(&s.repo, &["fsck", "--full", "--no-progress"])?;
+    s.git(&other, &["fsck", "--full", "--no-progress"])?;
+    s.git(&other, &["stash", "apply", "-q"])?;
+    assert_eq!(std::fs::read_to_string(other.join("shared.txt"))?, "shared-content");
+    assert!(s.repo.join(".git/objects").join(&unique[..2]).join(&unique[2..]).is_file());
+    assert!(s.is_present(&tree));
     Ok(())
 }
 

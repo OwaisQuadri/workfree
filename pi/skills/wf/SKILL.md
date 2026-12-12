@@ -25,7 +25,7 @@ To run a whole session in that checkout, the user starts Pi in it.
 
 ## Close
 - Action `close`, with `name`. wf commits uncommitted work as a checkpoint commit, then removes the checkout.
-- `offload: true` also pushes the branch to its remote, so the work becomes visible there. Then it deletes the local branch and frees its objects.
+- `offload: true` also pushes the branch to its remote, so the work becomes visible there. Then it deletes the local branch.
 - Set `offload` when you finished the work or pushed it for review, and you do not need the local copy. A close without `offload` keeps the branch locally.
 - Leave `force` unset. It deletes uncommitted work, and the tool asks the user to approve it. Set it only when the user tells you to discard the work.
 - Close only the worktrees that you created in this task, or that the user names.

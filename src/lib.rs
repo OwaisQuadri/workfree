@@ -122,19 +122,6 @@ fn loose_objects_size(dir: &Path) -> Option<u64> {
     std::str::from_utf8(kib).ok()?.parse::<u64>().ok()?.checked_mul(1024)
 }
 
-fn is_in_any_git_dir(common: &Path, names: &[&str]) -> bool {
-    let is_present = |dir: &Path| names.iter().any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok());
-    is_present(common) || std::fs::read_dir(common.join("worktrees")).is_ok_and(|entries| entries.flatten().any(|entry| is_present(&entry.path())))
-}
-
-fn is_index_locked(common: &Path) -> bool {
-    is_in_any_git_dir(common, &["index.lock"])
-}
-
-fn is_operation_in_progress(common: &Path) -> bool {
-    is_in_any_git_dir(common, &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_HEAD", "AUTO_MERGE", "sequencer", "rebase-merge", "rebase-apply", "BISECT_LOG"])
-}
-
 pub struct NestedCheckpoint {
     pub path: PathBuf,
     pub sha: String,
@@ -631,8 +618,6 @@ impl Worktree {
             let reason = if is_on_remote { KeptReason::DeleteFailed { remote, error } } else { KeptReason::DeleteAfterPushFailed { remote, error } };
             return kept(pushed_to, reason)
         }
-        progress("freeing space…");
-        let _ = self.free_unique_objects(&no_hooks, &tip);
         Ok(Some(Offload::Deleted { remote, is_pushed: !is_on_remote }))
     }
 
@@ -685,34 +670,6 @@ impl Worktree {
         let branch = branch_ref.trim_start_matches("refs/heads/");
         git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "branch", "-D", branch]))?;
         git(&self.path, &without_hooks(no_hooks, &["update-ref", "-d", tracking_ref]))?;
-        Ok(())
-    }
-
-    fn free_unique_objects(&self, no_hooks: &[OsString], tip: &str) -> Result<(), WorktreeErr> {
-        let objects = self.path.join(git_path(&self.path, "objects")?);
-        let common = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--git-common-dir"]))?;
-        let common = self.path.join(OsStr::from_bytes(common.trim_ascii_end()));
-        let listed = git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "rev-list", "--objects", "--no-object-names", tip, "--not", "--all", "--reflog", "--indexed-objects"]))?;
-        let candidates: HashMap<&[u8], (PathBuf, (i64, i64))> = listed.split(|b| *b == b'\n')
-            .filter_map(|sha| {
-                let (fanout, rest) = sha.split_at_checked(2)?;
-                let path = objects.join(OsStr::from_bytes(fanout)).join(OsStr::from_bytes(rest));
-                let m = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
-                Some((sha, (path, (m.mtime(), m.mtime_nsec()))))
-            })
-            .collect();
-        if candidates.is_empty() || is_index_locked(&common) || is_operation_in_progress(&common) { return Ok(()) }
-        let unreachable = git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "prune", "--dry-run", "--expire=now"]))?;
-        for line in unreachable.split(|b| *b == b'\n') {
-            let Some(space) = line.iter().position(|b| *b == b' ') else { continue };
-            let (sha, kind) = (&line[..space], &line[space + 1..]);
-            let Some((path, mtime)) = candidates.get(sha) else { continue };
-            if kind == b"commit" { continue }
-            if is_index_locked(&common) || is_operation_in_progress(&common) { return Ok(()) }
-            if std::fs::symlink_metadata(path).is_ok_and(|m| (m.mtime(), m.mtime_nsec()) == *mtime) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
         Ok(())
     }
 
