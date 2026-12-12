@@ -52,6 +52,7 @@ pub enum Command {
     Init,
     #[command(hide = true)]
     AutoClose {
-        repo: std::path::PathBuf
+        #[arg(required = true)]
+        repos: Vec<std::path::PathBuf>
     },
 }

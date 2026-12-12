@@ -197,7 +197,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // time measurement start
     let now = Instant::now();
-    let auto_close_repo = if matches!(cli.command, Command::AutoClose { .. }) { None } else { auto_close::repo_due_for_check() };
+    let auto_close_repos = if matches!(cli.command, Command::AutoClose { .. }) { Vec::new() } else { auto_close::repos_due_for_check() };
 
     match &cli.command {
 
@@ -371,11 +371,11 @@ fn main() -> ExitCode {
             print!("{}", include_str!("init.zsh"));
         }
 
-        Command::AutoClose { repo } => auto_close::run_helper(repo),
+        Command::AutoClose { repos } => auto_close::run_helper(repos),
     }
 
-    if let Some(repo) = auto_close_repo {
-        auto_close::start_helper(&repo);
+    if !auto_close_repos.is_empty() {
+        auto_close::start_helper(&auto_close_repos);
     }
 
     // time measurement end

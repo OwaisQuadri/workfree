@@ -51,7 +51,7 @@ wf close
 - `wf close --offload` pushes the branch to its remote, then deletes the local branch.
 - `.wf-ignore` lists paths that `wf new` does not copy, in `.gitignore` format.
 
-When you run a `wf` command, wf also closes worktrees in `<repo>.worktrees/` that nothing has changed for 3 days. It makes a checkpoint, the same as `wf close`. This check runs after the command, for the repository of the current folder, at most once an hour. wf skips a worktree that a running process uses, such as a shell or dev server. That process has its current folder, a file open for writing, or an open folder in the worktree. It also skips a worktree with submodules; close that one with `wf close`. Your next `wf` command shows what closed:
+When you run a `wf` command, wf also closes worktrees in `<repo>.worktrees/` that nothing has changed for 3 days. It makes a checkpoint, the same as `wf close`. This check runs after the command. It checks the repository of the current folder and each repository where you ran `wf` before. It checks each repository at most once an hour and uses the limit of that repository. wf skips a worktree that a running process uses, such as a shell or dev server. That process has its current folder, a file open for writing, or an open folder in the worktree. It also skips a worktree with submodules; close that one with `wf close`. Your next `wf` command shows what closed:
 
 ```text
 wf: auto-closed feat (checkpoint 9b52eec) · 1.20 GB reclaimed · idle 4 days
