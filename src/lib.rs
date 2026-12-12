@@ -657,13 +657,22 @@ impl Worktree {
             match head.status.code() {
                 Some(0) => is_any_head = true,
                 Some(1) => continue,
-                _ if matches!(git(&self.path, &[OsStr::new("check-ref-format"), &head_ref]), Err(WorktreeErr::GitFailed(_))) => continue,
+                _ if !self.is_broken_ref(no_hooks, &head_ref)? => continue,
                 _ => return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&head.stderr).trim().to_owned())),
             }
             let target = head.stdout.strip_suffix(b"\n").unwrap_or(&head.stdout);
             if target == remote_ref(remote, branch).as_bytes() { return Ok(Some(remote.clone())) }
         }
         Ok((!is_any_head && (branch == "main" || branch == "master")).then(|| push_remote.to_owned()))
+    }
+
+    fn is_broken_ref(&self, no_hooks: &[OsString], refname: &OsStr) -> Result<bool, WorktreeErr> {
+        let listing = Command::new("git").current_dir(&self.path).env("WF_HOOK_OFF", "false").env("LC_ALL", "C").env_remove("GIT_CONFIG")
+            .args(without_hooks(no_hooks, &["for-each-ref", "--format=%(refname)", "refs/remotes/"]))
+            .output().map_err(|_| WorktreeErr::GitError)?;
+        if !listing.status.success() { return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&listing.stderr).trim().to_owned())) }
+        let warning = [b"warning: ignoring broken ref ".as_slice(), refname.as_bytes()].concat();
+        Ok(listing.stderr.split(|b| *b == b'\n').any(|line| line == warning))
     }
 
     fn is_on_remote(&self, no_hooks: &[OsString], remote: &OsStr, branch_ref: &str, tip: &str, deadline: Instant) -> Result<bool, KeptReason> {

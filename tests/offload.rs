@@ -279,6 +279,19 @@ fn offload_pushes_when_a_remote_name_cannot_hold_a_ref() -> TestResult {
 }
 
 #[test]
+fn offload_pushes_when_an_unrelated_remote_name_is_too_long_for_a_ref_file() -> TestResult {
+    let s = Scratch::new("long-remote-name", true)?;
+    s.git(&s.repo, &["remote", "add", &"x".repeat(261), &s.origin.display().to_string()])?;
+    let feat = s.worktree("feat")?;
+    let tip = s.commit_file(&feat, "f", "f")?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert!(stderr.contains("· pushed to origin"), "{stderr}");
+    assert_eq!(s.sha(&s.origin, "feat"), Some(tip));
+    assert_eq!(s.sha(&s.repo, "refs/heads/feat"), None);
+    Ok(())
+}
+
+#[test]
 fn offload_pushes_to_the_exact_push_remote_name() -> TestResult {
     let s = Scratch::new("exact-push-remote", true)?;
     s.git(&s.root, &["init", "-q", "--bare", "-b", "main", "decoy.git"])?;
