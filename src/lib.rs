@@ -1618,15 +1618,19 @@ pub fn update_cache(change: impl FnOnce(&mut HashMap<PathBuf, WorktreeStorageCac
 struct CacheUpdate {
     path: PathBuf,
     read_cached_at: Option<SystemTime>,
-    entry: WorktreeStorageCacheEntry,
+    entry: Option<WorktreeStorageCacheEntry>,
 }
 
 impl CacheUpdate {
     fn apply(self, cache: &mut HashMap<PathBuf, WorktreeStorageCacheEntry>) {
         let current = cache.get(&self.path);
         if current.map(|entry| entry.cached_at) != self.read_cached_at { return }
-        if current.is_some_and(|entry| entry.cached_at == self.entry.cached_at && entry.since_event_id >= self.entry.since_event_id) { return }
-        cache.insert(self.path, self.entry);
+        let Some(new_entry) = self.entry else {
+            cache.remove(&self.path);
+            return
+        };
+        if current.is_some_and(|entry| entry.cached_at == new_entry.cached_at && entry.since_event_id >= new_entry.since_event_id) { return }
+        cache.insert(self.path, new_entry);
     }
 }
 
@@ -1731,14 +1735,15 @@ fn measure_for_cache(w: &Worktree, read_cached_at: Option<SystemTime>) -> (Resul
         (Ok(storage), Some(uuid)) => Some(CacheUpdate {
             path: w.path.clone(),
             read_cached_at,
-            entry: WorktreeStorageCacheEntry {
+            entry: Some(WorktreeStorageCacheEntry {
                 since_event_id: event_id,
                 cached_at: SystemTime::now(),
                 storage: *storage,
                 db_uuid: uuid
-            },
+            }),
         }),
-        _ => None
+        (Err(_), _) => Some(CacheUpdate { path: w.path.clone(), read_cached_at, entry: None }),
+        (Ok(_), None) => None
     };
     (storage_result, update)
 }
@@ -1754,7 +1759,7 @@ pub fn measure_all(wts: &[Worktree], history_wait: Duration) -> Vec<Result<Workt
                 return (storage_result, update, false)
             };
             match cached.revalidate(p, history_wait) {
-                FolderHistory::Unchanged { .. } => (Ok(cached.storage), Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: cached }), false),
+                FolderHistory::Unchanged { .. } => (Ok(cached.storage), Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }), false),
                 FolderHistory::Changed | FolderHistory::Unfinished => (Ok(cached.storage), None, true),
                 FolderHistory::Expired => {
                     let (storage_result, update) = measure_for_cache(w, Some(cached.cached_at));
@@ -1803,7 +1808,7 @@ pub fn refresh_cache(paths: &[PathBuf]) {
         let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || {
             let mut cached = cache.get(p).copied()?;
             match cached.revalidate(p, Duration::MAX) {
-                FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: cached }),
+                FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }),
                 FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
             }
         })).collect();
@@ -2406,15 +2411,28 @@ mod tests {
         Ok(std::fs::remove_dir_all(&root)?)
     }
 
+    fn literal_cache_entry(cached_at: SystemTime) -> WorktreeStorageCacheEntry {
+        WorktreeStorageCacheEntry { cached_at, since_event_id: 1, storage: WorktreeStorage { allocated: 10, private: 5 }, db_uuid: [0; 16] }
+    }
+
     #[test]
-    fn cache_update_does_not_restore_entry_removed_after_it_was_read() -> TestResult {
-        let (root, mut entry) = storage_cache_folders("cache-removed")?;
-        let read_cached_at = Some(entry.cached_at);
-        entry.since_event_id += 1;
+    fn cache_update_does_not_restore_entry_removed_after_it_was_read() {
+        let entry = literal_cache_entry(SystemTime::UNIX_EPOCH);
         let mut cache = HashMap::new();
-        CacheUpdate { path: root.join("watched"), read_cached_at, entry }.apply(&mut cache);
+        CacheUpdate { path: PathBuf::from("/wt"), read_cached_at: Some(entry.cached_at), entry: Some(entry) }.apply(&mut cache);
         assert!(cache.is_empty());
-        Ok(std::fs::remove_dir_all(&root)?)
+    }
+
+    #[test]
+    fn failed_measure_removes_cache_entry_only_when_cached_at_matches_read() {
+        let path = PathBuf::from("/wt");
+        let read = literal_cache_entry(SystemTime::UNIX_EPOCH);
+        let newer = literal_cache_entry(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        let mut cache = HashMap::from([(path.clone(), newer)]);
+        CacheUpdate { path: path.clone(), read_cached_at: Some(read.cached_at), entry: None }.apply(&mut cache);
+        assert!(cache.contains_key(&path));
+        CacheUpdate { path: path.clone(), read_cached_at: Some(newer.cached_at), entry: None }.apply(&mut cache);
+        assert!(cache.is_empty());
     }
 
     #[test]
