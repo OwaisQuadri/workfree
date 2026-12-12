@@ -262,6 +262,50 @@ fn killed_helper_keeps_the_result_of_a_worktree_it_already_closed() -> TestResul
 }
 
 #[test]
+fn wf_open_during_the_scan_of_a_running_helper_keeps_the_worktree() -> TestResult {
+    let s = Scratch::new("open-during-scan", "2s")?;
+    let big = s.new_worktree("big")?;
+    let target = big.join("target");
+    for folder in 0..200 {
+        let folder = target.join(folder.to_string());
+        std::fs::create_dir_all(&folder)?;
+        for file in 0..500 {
+            File::create(folder.join(file.to_string()))?;
+        }
+    }
+    let hold = s.root.join("hold");
+    assert!(Command::new("mkfifo").arg(&hold).status()?.success());
+    let big_git_folder = s.git(&big, &["rev-parse", "--absolute-git-dir"])?;
+    s.git(&s.repo, &["config", "extensions.worktreeConfig", "true"])?;
+    std::fs::write(Path::new(&big_git_folder).join("config.worktree"), format!("[include]\n\tpath = {}\n", hold.display()))?;
+    wait_past(Duration::from_secs(2));
+    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
+    let started = Instant::now();
+    let writer = loop {
+        match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&hold) {
+            Ok(writer) => break writer,
+            Err(_) if started.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(e.into())
+            }
+        }
+    };
+    let empty = s.root.join("empty");
+    File::create(&empty)?;
+    std::fs::rename(&empty, &hold)?;
+    drop(writer);
+    let opened = s.wf(&["open", "big"], false)?;
+    let is_helper_running = helper.try_wait()?.is_none();
+    helper.wait()?;
+    assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
+    assert!(is_helper_running);
+    assert!(big.exists());
+    Ok(())
+}
+
+#[test]
 fn pending_lines_of_every_repository_print_once_with_the_folder_name_of_other_repositories() -> TestResult {
     let s = Scratch::new("pending", "1d")?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();

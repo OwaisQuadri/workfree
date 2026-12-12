@@ -182,16 +182,17 @@ fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
     let Ok(wts) = Worktree::list(Some(repo)) else { return };
     let Some(folder) = wts.iter().find(|wt| wt.is_main()).and_then(Worktree::worktrees_folder).and_then(|folder| folder.canonicalize().ok()) else { return };
     let Some(cwds) = process_cwds() else { return };
+    let cutoff = i64::try_from(now.saturating_sub(limit)).unwrap_or(i64::MAX);
     state.repos.entry(repo.to_path_buf()).or_default().skipped.retain(|path, skipped_at| path.exists() && now.saturating_sub(*skipped_at) < limit);
     for wt in &wts {
         if wt.is_main() || wt.is_locked() || state.repos.get(repo).is_some_and(|repo_state| repo_state.skipped.contains_key(&wt.path)) { continue }
         let Ok(path) = wt.path.canonicalize() else { continue };
         let is_busy = |cwds: &[PathBuf]| cwds.iter().any(|cwd| cwd.starts_with(&path));
         if path.parent() != Some(folder.as_path()) || is_busy(&cwds) { continue }
-        let refused = match idle_seconds(&path, now, limit) {
-            Ok(idle) if idle < limit => continue,
-            Ok(idle) => {
-                if process_cwds().is_none_or(|cwds| is_busy(&cwds)) { continue }
+        let refused = match idle_seconds(&path, now, cutoff) {
+            Ok((idle, _)) if idle < limit => continue,
+            Ok((idle, roots)) => {
+                if process_cwds().is_none_or(|cwds| is_busy(&cwds)) || roots.iter().any(|root| !std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.ctime() <= cutoff)) { continue }
                 match wt.close(&wts, false, None) {
                     Ok(closed) => {
                         state.add_pending(file, repo, format!("auto-closed {} · idle {}", describe_close(&wt.name(), &closed), format_idle(idle)));
@@ -210,11 +211,11 @@ fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
     }
 }
 
-fn idle_seconds(worktree: &Path, now: u64, limit: u64) -> Result<u64, AutoCloseErr> {
+fn idle_seconds(worktree: &Path, now: u64, cutoff: i64) -> Result<(u64, [PathBuf; 2]), AutoCloseErr> {
     let git_folder = git_folder(worktree).ok_or_else(|| AutoCloseErr::NoGitFolder(worktree.to_path_buf()))?;
-    let cutoff = i64::try_from(now.saturating_sub(limit)).unwrap_or(i64::MAX);
-    let newest = newest_change(&[worktree.to_path_buf(), git_folder], cutoff)?;
-    Ok(u64::try_from(newest).map_or(now, |newest| now.saturating_sub(newest)))
+    let roots = [worktree.to_path_buf(), git_folder];
+    let newest = newest_change(&roots, cutoff)?;
+    Ok((u64::try_from(newest).map_or(now, |newest| now.saturating_sub(newest)), roots))
 }
 
 fn git_folder(worktree: &Path) -> Option<PathBuf> {
