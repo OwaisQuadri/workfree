@@ -200,6 +200,33 @@ fn install_into_an_unwritable_zshrc_names_the_line_to_add() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn install_into_an_unwritable_home_names_the_profile_line_and_the_bash_line() -> TestResult {
+    let root = temp_root("bash-unwritable-home")?;
+    std::fs::write(root.join(".profile"), "export A=1\n")?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))?;
+    let installed = install(&root, "/bin/bash", &[]);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
+    let is_profile_created = root.join(".bash_profile").exists();
+    std::fs::remove_dir_all(&root)?;
+    let (out, stderr) = installed?;
+    assert!(!out.status.success());
+    assert!(stderr.contains("[ -f ~/.profile ] && . ~/.profile\neval \"$(wf init bash)\""), "{stderr}");
+    assert!(!is_profile_created);
+    Ok(())
+}
+
+#[test]
+fn init_help_names_the_profile_line_for_bash() -> TestResult {
+    let root = temp_root("help")?;
+    let out = wf(&root, "/bin/zsh", &[], &["init", "--help"]);
+    std::fs::remove_dir_all(&root)?;
+    let out = out?;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)?.contains("if ~/.bash_profile does not exist yet, first add this line, so bash keeps reading ~/.profile: [ -f ~/.profile ] && . ~/.profile"));
+    Ok(())
+}
+
 fn hook_session(name: &str, shell: &Path, shell_args: &[&str], script: &str) -> Result<(Output, PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let root = temp_root(name)?;
     let bin = root.join("bin");

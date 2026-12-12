@@ -15,7 +15,7 @@ function wf
     set -l out (command wf $argv)
     or return
     if test -n "$out" -a -d "$out"
-        cd -- "$out"
+        cd "$out"
     else if test -n "$out"
         printf '%s\n' $out
     end

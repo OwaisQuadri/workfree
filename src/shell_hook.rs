@@ -15,8 +15,8 @@ pub enum ShellHookErr {
     UnsupportedShell(String),
     #[error("could not find your home folder")]
     NoHome,
-    #[error("could not update {}: {source}. Add this line to it by hand: {line}", file.display())]
-    Update { file: PathBuf, line: &'static str, source: io::Error },
+    #[error("could not update {}: {source}. Add this to the end of it by hand:\n{lines}", file.display())]
+    Update { file: PathBuf, lines: String, source: io::Error },
 }
 
 fn non_empty_var(name: &str) -> Option<OsString> {
@@ -71,11 +71,10 @@ impl Shell {
 
     pub fn install(self, file: &Path) -> Result<bool, ShellHookErr> {
         let line = self.startup_line();
-        let update_err = |source| ShellHookErr::Update { file: file.to_path_buf(), line, source };
         let (contents, is_new_file) = match fs::read(file) {
             Ok(contents) => (contents, false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
-            Err(e) => return Err(update_err(e)),
+            Err(e) => return Err(ShellHookErr::Update { file: file.to_path_buf(), lines: line.to_string(), source: e }),
         };
         if String::from_utf8_lossy(&contents).lines().any(|existing| existing.contains("wf init")) {
             return Ok(false)
@@ -85,6 +84,8 @@ impl Shell {
             Shell::Bash if is_new_file => bash_login_fallback(file),
             _ => "",
         };
+        let lines = format!("{login_fallback}{line}");
+        let update_err = |source| ShellHookErr::Update { file: file.to_path_buf(), lines: lines.clone(), source };
         if let Some(folder) = file.parent() {
             fs::create_dir_all(folder).map_err(update_err)?;
         }
@@ -92,7 +93,7 @@ impl Shell {
             .create(true)
             .append(true)
             .open(file)
-            .and_then(|mut opened| opened.write_all(format!("{separator}{login_fallback}{line}\n").as_bytes()))
+            .and_then(|mut opened| opened.write_all(format!("{separator}{lines}\n").as_bytes()))
             .map_err(update_err)?;
         Ok(true)
     }

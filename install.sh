@@ -57,17 +57,29 @@ case ":$PATH:" in
         PATH_LINE="export PATH=\"$INSTALL_DIR:\$PATH\""
         LOGIN_SHELL="${SHELL:-}"
         case "${LOGIN_SHELL##*/}" in
-            zsh) HOOK_LINE='eval "$(wf init zsh)"' ;;
-            bash) HOOK_LINE='eval "$(wf init bash)"' ;;
+            zsh)
+                STARTUP_FILE='~/.zshrc'
+                HOOK_LINE='eval "$(wf init zsh)"'
+                ;;
+            bash)
+                STARTUP_FILE='~/.bash_profile'
+                HOOK_LINE='eval "$(wf init bash)"'
+                ;;
             fish)
+                STARTUP_FILE='~/.config/fish/config.fish'
                 PATH_LINE="fish_add_path \"$INSTALL_DIR\""
                 HOOK_LINE='wf init fish | source'
                 ;;
             *) HOOK_LINE="" ;;
         esac
         if [ -n "$HOOK_LINE" ]; then
-            say "Done, but $INSTALL_DIR is not on your PATH. Add these two lines to your shell startup file, in this order:"
+            say "Done, but $INSTALL_DIR is not on your PATH. Add these two lines to the end of $STARTUP_FILE, in this order:"
             printf '\n    %s\n    %s\n\n' "$PATH_LINE" "$HOOK_LINE"
+            if [ "${LOGIN_SHELL##*/}" = bash ]; then
+                say "If ~/.bash_profile does not exist yet, first add this line, so bash keeps reading ~/.profile:"
+                printf '\n    %s\n\n' '[ -f ~/.profile ] && . ~/.profile'
+                say "If you have ~/.bash_login, use the same line with ~/.bash_login instead."
+            fi
         else
             say "Done, but $INSTALL_DIR is not on your PATH. Add this line to your shell startup file:"
             printf '\n    %s\n\n' "$PATH_LINE"
