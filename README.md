@@ -71,6 +71,8 @@ This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf
 pi install git:github.com/OwaisQuadri/workfree
 ```
 
+The package builds its own `wf` for the agent. It does not install or update the `wf` in your terminal. To update that `wf`, run the install script again.
+
 ## Other coding agents
 
 If you use another coding agent, such as Claude Code, Codex or Cursor, paste this into its chat once:
