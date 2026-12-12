@@ -854,9 +854,10 @@ fn command_in_one_repository_closes_an_idle_worktree_of_another_known_repository
     let app = s.root.join("app");
     std::fs::create_dir(&app)?;
     s.init_repo(&app, "2s")?;
-    let created = s.wf_command(&["new", "feat"], false).current_dir(&app).output()?;
-    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
     let wt = s.root.join("app.worktrees/feat");
+    s.git(&app, &["worktree", "add", "-q", "-b", "feat", wt.to_str().ok_or("path is not UTF-8")?])?;
+    let opened = s.wf_command(&["open", "feat"], false).current_dir(&app).output()?;
+    assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
     std::fs::write(wt.join("notes.txt"), "work")?;
     let mut repositories = OpenOptions::new().append(true).open(s.support("repositories"))?;
     writeln!(repositories, "{}", s.root.join("gone").display())?;
@@ -867,6 +868,24 @@ fn command_in_one_repository_closes_an_idle_worktree_of_another_known_repository
     assert_eq!(s.git(&app, &["log", "-1", "--format=%s", "feat"])?, "wf: checkpoint");
     let next = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
     assert!(next.starts_with("wf: [app] auto-closed feat "), "{next}");
+    Ok(())
+}
+
+#[test]
+fn trash_of_another_known_repository_waits_for_its_hourly_check() -> TestResult {
+    let s = Scratch::new("other-trash", "1d")?;
+    let app = s.root.join("app");
+    std::fs::create_dir(&app)?;
+    s.init_repo(&app, "1d")?;
+    let listed = s.wf_command(&["list"], false).current_dir(&app).output()?;
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let entry = app.join(".git/wf-trash/feat");
+    std::fs::create_dir_all(entry.join(".delete"))?;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+    let state = serde_json::json!({ "repos": { app.to_str().ok_or("path is not UTF-8")?: { "checked_at": now } } });
+    std::fs::write(s.support("auto-close.json"), serde_json::to_vec(&state)?)?;
+    s.check(&["list"])?;
+    assert!(entry.join(".delete").exists());
     Ok(())
 }
 

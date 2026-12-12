@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, ffi::{CStr, OsStr}, fs::{File, OpenOp
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use workfree_rust::{ReadErr, Worktree, WorktreeErr, known_repositories, make_dirs_owner_writable, newest_change, reset_index_after_checkpoint};
+use workfree_rust::{ReadErr, Worktree, WorktreeErr, known_repositories, make_dirs_owner_writable, newest_change, remember_repository, reset_index_after_checkpoint};
 
 use crate::{describe_close, record_close, support_file};
 
@@ -199,22 +199,27 @@ fn main_checkout_of(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn repos_due_for_check() -> Vec<PathBuf> {
-    if std::env::var_os(OFF_VARIABLE).is_some() || std::env::var_os("GIT_DIR").is_some() { return Vec::new() }
-    let Some(file) = support_file("auto-close.json") else { return Vec::new() };
+    if std::env::var_os("GIT_DIR").is_some() { return Vec::new() }
     let current = std::env::current_dir().ok().and_then(|dir| main_checkout_of(&dir));
+    let repositories = support_file("repositories");
+    if let (Some(repo), Some(repositories)) = (&current, &repositories) {
+        let _ = remember_repository(repositories, repo);
+    }
+    if std::env::var_os(OFF_VARIABLE).is_some() { return Vec::new() }
+    let Some(file) = support_file("auto-close.json") else { return Vec::new() };
     let state = State::load(&file);
     if state.repos.values().any(|repo_state| !repo_state.pending.is_empty()) {
         print_pending(current.as_deref(), &file);
     }
-    let known = support_file("repositories").map(|file| known_repositories(&file)).unwrap_or_default();
-    let mut repos: Vec<PathBuf> = current.into_iter()
+    let known = repositories.map(|file| known_repositories(&file)).unwrap_or_default();
+    let mut repos: Vec<PathBuf> = current.iter().cloned()
         .chain(known.iter().filter(|repo| repo.join(".git").is_dir()).filter_map(|repo| main_checkout_of(repo)))
         .collect();
     let mut seen = HashSet::new();
     repos.retain(|repo| seen.insert(repo.clone()));
     repos.retain(|repo| {
-        let is_trash_used = std::fs::read_dir(repo.join(TRASH_FOLDER)).is_ok_and(|mut entries| entries.next().is_some());
-        is_trash_used || state.repos.get(repo).is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS)
+        let is_current_trash_used = current.as_ref() == Some(repo) && std::fs::read_dir(repo.join(TRASH_FOLDER)).is_ok_and(|mut entries| entries.next().is_some());
+        is_current_trash_used || state.repos.get(repo).is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS)
     });
     repos
 }
