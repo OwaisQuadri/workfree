@@ -220,6 +220,9 @@ test("bash calls of wf new, open and close are blocked in any simple command and
     "function f() { wf close x; }",
     "coproc wf close x",
     "repeat 3 wf close x",
+    "for ((i=1; i<64; i<<=1)); do echo $i; done\nwf close x",
+    "time (( n = 1 << 4 ))\nwf close x",
+    "echo $[1<<4]\nwf close x",
   ]) {
     expect({ command, block: decide("bash", command).result }).toMatchObject({ command, block: { block: true } });
   }
@@ -243,6 +246,8 @@ test("bash commands that only mention wf new, open or close, and wf list and wf 
     "cat <<<'wf close x'",
     "ls # cleanup; wf close x",
     "git commit -m $'Don\\'t lose work\nwf close now checkpoints'",
+    "for ((i=0; i<3; i++)); do echo $i; done",
+    "echo $[1<<4]; wf list",
   ]) {
     expect({ command, block: decide("bash", command).result }).toEqual({ command, block: undefined });
   }

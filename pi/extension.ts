@@ -18,6 +18,7 @@ const parameters = Type.Object({
 const binaryName = "wf";
 const worktreeActions = new Set(["new", "open", "close"]);
 const reservedWords = new Set(["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "coproc"]);
+const arithmeticLeaders = new Set(["for", "time", "select"]);
 const commandWrappers = new Map<string, string[]>([
   ["builtin", []],
   ["command", []],
@@ -94,6 +95,22 @@ function simpleCommands(script: string): string[][] | undefined {
       commands.push(words);
       words = [];
     };
+    const skipArithmetic = (from: number, opener: string, close: string): number => {
+      let open = 1;
+      let index = from;
+      for (; index < script.length && open > 0; index++) {
+        if (script.startsWith("$(", index)) {
+          index = scan(index + 2, ")", nesting + 1);
+        } else if (script[index] === "`") {
+          index = scan(index + 1, "`", nesting + 1);
+        } else if (script[index] === opener) {
+          open++;
+        } else if (script[index] === close) {
+          open--;
+        }
+      }
+      return index - 1;
+    };
     let index = start;
     for (; index < script.length; index++) {
       const char = script[index];
@@ -124,26 +141,21 @@ function simpleCommands(script: string): string[][] | undefined {
       } else if (char === "\\") {
         index++;
         if (index < script.length && script[index] !== "\n") word = (word ?? "") + script[index];
+      } else if (char === "$" && script[index + 1] === "[") {
+        word ??= "";
+        index = skipArithmetic(index + 2, "[", "]");
       } else if (char === "$" && script[index + 1] === "(") {
         word ??= "";
         index = scan(index + 2, ")", nesting + 1);
       } else if (char === "`") {
         word ??= "";
         index = scan(index + 1, "`", nesting + 1);
-      } else if (script.startsWith("((", index) && word === undefined && words.every((each) => reservedWords.has(each))) {
-        let parens = 2;
-        for (index += 2; index < script.length && parens > 0; index++) {
-          if (script.startsWith("$(", index)) {
-            index = scan(index + 2, ")", nesting + 1);
-          } else if (script[index] === "`") {
-            index = scan(index + 1, "`", nesting + 1);
-          } else if (script[index] === "(") {
-            parens++;
-          } else if (script[index] === ")") {
-            parens--;
-          }
-        }
-        index--;
+      } else if (
+        script.startsWith("((", index) &&
+        word === undefined &&
+        words.every((each) => reservedWords.has(each) || arithmeticLeaders.has(each))
+      ) {
+        index = skipArithmetic(index + 1, "(", ")");
         endCommand();
       } else if (char === "#" && word === undefined) {
         const newline = script.indexOf("\n", index);
