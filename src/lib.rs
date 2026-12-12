@@ -1048,7 +1048,8 @@ fn replicate_entry(src: &Path, dst: &Path, file_type: FileType, wf_ignore: &WfIg
                 Ok(()) => return Ok(()),
                 Err(e) if is_clone_unsupported(&e) => *is_cloned = false,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(copy_failed(dst, e)),
+                Err(e) if std::fs::symlink_metadata(dst).is_ok() => return Err(copy_failed(dst, e)),
+                Err(_) => {}
             }
         }
         let is_created = match std::fs::create_dir(dst) {

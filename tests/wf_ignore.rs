@@ -210,6 +210,29 @@ fn wf_new_copies_fifos_in_whole_cloned_and_per_file_folders() -> TestResult {
 }
 
 #[test]
+fn wf_new_copies_folder_holding_unreadable_fifo_file_by_file_when_whole_clone_fails() -> TestResult {
+    let (root, repo) = repo("unreadable-fifo", &[("README.md", "")])?;
+    git(&repo, &["branch", "existing"])?;
+    write(&repo, ".wf-ignore", "/ignored/\n")?;
+    write(&repo, "other/a", "a")?;
+    let made = Command::new("mkfifo").args(["-m", "000"]).arg(repo.join("other/p")).status()?;
+    let mut copies = Vec::new();
+    for name in ["fresh", "existing"] {
+        let copied = wf_new(&root, &repo, name).and_then(|(_, wt)| {
+            let fifo = std::fs::symlink_metadata(wt.join("other/p"))?;
+            Ok((std::fs::read_to_string(wt.join("other/a"))?, fifo.file_type().is_fifo(), std::os::unix::fs::PermissionsExt::mode(&fifo.permissions()) & 0o777))
+        });
+        copies.push(copied);
+    }
+    std::fs::remove_dir_all(&root)?;
+    assert!(made.success());
+    for copied in copies {
+        assert_eq!(copied?, ("a".to_owned(), true, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn write_default_wf_ignore_keeps_foreign_file_with_its_temp_name() -> TestResult {
     let (root, repo) = repo("foreign-temp", &[("pyproject.toml", "")])?;
     let foreign = repo.join(format!(".wf-ignore.{}.tmp", std::process::id()));
