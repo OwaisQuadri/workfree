@@ -255,7 +255,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     if (commands.some(isWorktreeCall)) {
       return { block: true, reason: `Use the ${toolName} tool for wf new, wf open and wf close. Run wf list and wf status in bash.` };
     }
-    if (isBuilt()) {
+    if (commands.some(([program]) => program === binaryName) && isBuilt()) {
       event.input.command = `PATH=${shellQuote(releaseDirectory)}:"$PATH"\n${event.input.command}`;
     }
   });
