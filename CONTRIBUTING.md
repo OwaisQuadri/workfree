@@ -35,7 +35,7 @@ Add a test for a bug, a regression or a rule on the main path. Give the test a n
 
 ## Code style
 
-- Do not add comments or documentation comments. Use clear names. This also applies to scripts.
+- Do not add comments or documentation comments. Use clear names. This also applies to scripts. The only exception is a `// SAFETY:` comment before an `unsafe` block, which tells why the block is safe.
 - Start a Boolean name with `is`.
 - In new program code, do not force an operation that can fail, such as `unwrap()` or `expect()`.
 - Use typed error enums with `thiserror`. Do not use `anyhow`.

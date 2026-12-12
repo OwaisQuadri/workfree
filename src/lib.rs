@@ -565,6 +565,14 @@ impl Worktree {
         String::from_utf8(head).ok().map(|head| head.trim_end().to_owned())
     }
 
+    pub fn lock(&self, main: &Path, reason: &str) -> Result<(), WorktreeErr> {
+        let no_hooks = no_hooks(main)?;
+        let mut args = without_hooks(&no_hooks, &["worktree", "lock", "--reason", reason]);
+        args.push(self.path.as_os_str());
+        git(main, &args)?;
+        Ok(())
+    }
+
     pub fn close(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
         let prepared = self.prepare_close(worktrees, is_forced)?;
         self.finish_close(prepared, offload_progress)

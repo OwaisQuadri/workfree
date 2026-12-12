@@ -14,8 +14,11 @@ const TRASH_FOLDER: &str = ".git/wf-trash";
 const CLOSE_FILE: &str = "close.json";
 const CLOSE_TEMP_FILE: &str = "close.json.tmp";
 const DELETE_FOLDER: &str = ".delete";
+const LOCKED_FILE: &str = "locked";
+const LOCK_REASON: &str = "wf auto-close in progress";
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 const FWRITE: u32 = 2;
+const VDIR: libc::c_int = 2;
 
 #[derive(Error, Debug)]
 enum AutoCloseErr {
@@ -41,6 +44,9 @@ enum AutoCloseErr {
     #[error("not a worktree of this repository")]
     NotOwned,
 
+    #[error("could not lock it: {0}")]
+    LockFailed(WorktreeErr),
+
     #[error("could not move it aside: {0}")]
     MoveFailed(std::io::Error),
 
@@ -50,8 +56,8 @@ enum AutoCloseErr {
     #[error("used during the close")]
     UsedDuringClose,
 
-    #[error("a check stopped during the close{}", checkpoint.as_ref().map_or(String::new(), |sha| format!("; checkpoint {sha} kept")))]
-    StoppedDuringClose { checkpoint: Option<String> },
+    #[error("a check stopped during the close{}{}", checkpoint.as_ref().map_or(String::new(), |sha| format!("; checkpoint {sha} kept")), if *is_unlinked { "; it is no longer a git worktree" } else { "" })]
+    StoppedDuringClose { checkpoint: Option<String>, is_unlinked: bool },
 
     #[error("{reason}; it stays at {}", path.display())]
     KeptInTrash { reason: Box<AutoCloseErr>, path: PathBuf },
@@ -141,8 +147,16 @@ impl CloseRecord {
         if std::fs::symlink_metadata(&self.original).is_ok() || std::fs::rename(moved, &self.original).is_err() {
             return (checkpoint, Some(moved.to_path_buf()))
         }
+        self.unlock();
         let _ = std::fs::remove_dir_all(entry);
         (checkpoint, None)
+    }
+
+    fn unlock(&self) {
+        let locked = self.admin.join(LOCKED_FILE);
+        if std::fs::read_to_string(&locked).is_ok_and(|reason| reason.strip_suffix('\n') == Some(LOCK_REASON)) {
+            let _ = std::fs::remove_file(&locked);
+        }
     }
 
     fn restore_or_keep(&self, entry: &Path, moved: &Path, reason: AutoCloseErr) -> AutoCloseErr {
@@ -189,7 +203,8 @@ pub fn repo_due_for_check() -> Option<PathBuf> {
         print_pending(repo.as_deref(), &file);
     }
     let repo = repo?;
-    state.repos.get(&repo).is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS).then_some(repo)
+    let is_trash_used = std::fs::read_dir(repo.join(TRASH_FOLDER)).is_ok_and(|mut entries| entries.next().is_some());
+    (is_trash_used || state.repos.get(&repo).is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS)).then_some(repo)
 }
 
 fn print_pending(current: Option<&Path>, file: &Path) {
@@ -237,6 +252,8 @@ pub fn run_helper(repo: &Path) {
     let (Some(_lock), Some(file)) = (lock(), support_file("auto-close.json")) else { return };
     let mut state = State::load(&file);
     let now = now();
+    let Ok(wts) = Worktree::list(Some(repo)) else { return };
+    recover(repo, &wts, &mut state, &file, now);
     let repo_state = state.repos.entry(repo.to_path_buf()).or_default();
     if now.saturating_sub(repo_state.checked_at) < CHECK_INTERVAL_SECONDS { return }
     repo_state.checked_at = now;
@@ -259,7 +276,7 @@ fn limit(repo: &Path) -> Result<Option<Duration>, AutoCloseErr> {
     }
 }
 
-fn finish_deletion(entry: &Path, record: Option<&CloseRecord>, repo: &Path, state: &mut State, file: &Path) {
+fn finish_deletion(entry: &Path, record: Option<&CloseRecord>, repo: &Path, state: &mut State, file: &Path) -> std::io::Result<()> {
     if let Some(record) = record
         && record.admin.parent() == Some(repo.join(".git/worktrees").as_path())
         && record.is_admin_of_original()
@@ -268,9 +285,10 @@ fn finish_deletion(entry: &Path, record: Option<&CloseRecord>, repo: &Path, stat
         let _ = std::fs::remove_dir_all(&record.admin);
     }
     make_dirs_owner_writable(entry);
-    if std::fs::remove_dir_all(entry).is_err() { return }
+    std::fs::remove_dir_all(entry)?;
     state.repos.entry(repo.to_path_buf()).or_default().deleting.retain(|deleting| deleting != entry);
     let _ = state.save(file);
+    Ok(())
 }
 
 fn recover(repo: &Path, wts: &[Worktree], state: &mut State, file: &Path, now: u64) {
@@ -285,16 +303,17 @@ fn recover(repo: &Path, wts: &[Worktree], state: &mut State, file: &Path, now: u
         let record = CloseRecord::load(&entry);
         let repo_state = state.repos.entry(repo.to_path_buf()).or_default();
         if repo_state.deleting.contains(&entry) || std::fs::symlink_metadata(entry.join(DELETE_FOLDER)).is_ok() {
-            finish_deletion(&entry, record.as_ref(), repo, state, file);
+            let _ = finish_deletion(&entry, record.as_ref(), repo, state, file);
             continue
         }
         if repo_state.skipped.contains_key(&entry) || record.as_ref().is_some_and(|record| repo_state.skipped.contains_key(&record.original)) { continue }
         let moved = record.as_ref().and_then(|record| record.moved(&entry)).filter(|moved| std::fs::symlink_metadata(moved).is_ok());
         let (name, reason) = match (record, moved) {
             (Some(record), Some(moved)) => {
+                let is_unlinked = !record.is_admin_of_original();
                 let (checkpoint, kept_at) = record.restore(&entry, &moved);
                 let name = wts.iter().find(|wt| wt.path == record.original).map_or_else(|| record.original.file_name().unwrap_or_default().to_string_lossy().into_owned(), Worktree::name);
-                let reason = AutoCloseErr::StoppedDuringClose { checkpoint };
+                let reason = AutoCloseErr::StoppedDuringClose { checkpoint, is_unlinked };
                 let reason = match kept_at {
                     Some(path) => AutoCloseErr::KeptInTrash { reason: Box::new(reason), path },
                     None => reason,
@@ -309,7 +328,7 @@ fn recover(repo: &Path, wts: &[Worktree], state: &mut State, file: &Path, now: u
             _ => {
                 repo_state.skipped.insert(entry.clone(), now);
                 let name = entry.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                (name, AutoCloseErr::KeptInTrash { reason: Box::new(AutoCloseErr::StoppedDuringClose { checkpoint: None }), path: entry })
+                (name, AutoCloseErr::KeptInTrash { reason: Box::new(AutoCloseErr::StoppedDuringClose { checkpoint: None, is_unlinked: false }), path: entry })
             }
         };
         state.add_pending(file, repo, format!("auto-close skipped {name}: {reason}"));
@@ -318,7 +337,6 @@ fn recover(repo: &Path, wts: &[Worktree], state: &mut State, file: &Path, now: u
 
 fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
     let Ok(wts) = Worktree::list(Some(repo)) else { return };
-    recover(repo, &wts, state, file, now);
     let Some(main) = wts.iter().find(|wt| wt.is_main()) else { return };
     let Some(folder) = main.worktrees_folder().and_then(|folder| folder.canonicalize().ok()) else { return };
     let limit = match limit(repo) {
@@ -355,20 +373,29 @@ fn close_one(wt: &Worktree, wts: &[Worktree], repo: &Path, idle: u64, walk_start
     let (Some(admin_name), Some(name)) = (admin.file_name(), wt.path.file_name()) else { return Err(AutoCloseErr::NotOwned) };
     let record = CloseRecord { original: wt.path.clone(), admin: admin.clone(), head: wt.head_commit() };
     let trash = repo.join(TRASH_FOLDER);
-    let entry = trash.join(admin_name);
-    if std::fs::symlink_metadata(&entry).is_ok() { return Ok(()) }
+    let mut entry_name = admin_name.to_os_string();
+    entry_name.push(format!("-{}-{}", std::process::id(), now()));
+    let entry = trash.join(entry_name);
     create_dir_all(&trash).and_then(|()| std::fs::create_dir(&entry)).map_err(|source| AutoCloseErr::Write { path: entry.clone(), source })?;
     if let Err(e) = record.save(&entry) {
         let _ = std::fs::remove_dir_all(&entry);
         return Err(e)
     }
+    if let Err(e) = wt.lock(repo, LOCK_REASON) {
+        let _ = std::fs::remove_dir_all(&entry);
+        return Err(AutoCloseErr::LockFailed(e))
+    }
     let moved = entry.join(name);
     if let Err(source) = std::fs::rename(&wt.path, &moved) {
+        record.unlock();
         let _ = std::fs::remove_dir_all(&entry);
         return Err(AutoCloseErr::MoveFailed(source))
     }
+    let roots: Option<Vec<PathBuf>> = std::fs::read_dir(&admin).ok().map(|entries| std::iter::once(moved.clone())
+        .chain(entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.file_name() != Some(OsStr::new(LOCKED_FILE))))
+        .collect());
     let is_used = process_paths().is_none_or(|paths| paths.iter().any(|path| path.starts_with(&moved)))
-        || !newest_change(&[moved.clone(), admin], walk_started, true).is_ok_and(|newest| newest < walk_started);
+        || !roots.is_some_and(|roots| newest_change(&roots, walk_started, true).is_ok_and(|newest| newest < walk_started));
     if is_used {
         return match record.restore_or_keep(&entry, &moved, AutoCloseErr::UsedDuringClose) {
             AutoCloseErr::UsedDuringClose => Ok(()),
@@ -397,7 +424,9 @@ fn close_one(wt: &Worktree, wts: &[Worktree], repo: &Path, idle: u64, walk_start
         state.add_pending(file, repo, format!("warning: {e}"));
     }
     let _ = std::fs::rename(&moved, entry.join(DELETE_FOLDER));
-    finish_deletion(&entry, Some(&record), repo, state, file);
+    if let Err(e) = finish_deletion(&entry, Some(&record), repo, state, file) {
+        state.add_pending(file, repo, format!("warning: could not delete {}: {e}", entry.display()));
+    }
     Ok(())
 }
 
@@ -422,7 +451,7 @@ fn process_paths() -> Option<Vec<PathBuf>> {
     let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
     pids.truncate(usize::try_from(listed).ok()?);
     let own = libc::pid_t::try_from(std::process::id()).ok()?;
-    Some(pids.into_iter().filter(|&pid| pid > 0 && pid != own).flat_map(|pid| process_cwd(pid).into_iter().chain(written_files(pid))).collect())
+    Some(pids.into_iter().filter(|&pid| pid > 0 && pid != own).flat_map(|pid| process_cwd(pid).into_iter().chain(files_in_use(pid))).collect())
 }
 
 fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
@@ -435,7 +464,7 @@ fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
     vnode_path(&info.pvi_cdir)
 }
 
-fn written_files(pid: libc::pid_t) -> Vec<PathBuf> {
+fn files_in_use(pid: libc::pid_t) -> Vec<PathBuf> {
     let needed =
         // SAFETY: a null buffer with size 0 only asks for the size of the descriptor list.
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
@@ -456,7 +485,7 @@ fn written_files(pid: libc::pid_t) -> Vec<PathBuf> {
         let written =
             // SAFETY: info is a VnodeFdInfoWithPath of exactly size bytes, laid out like struct vnode_fdinfowithpath.
             unsafe { libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, (&raw mut info).cast(), size) };
-        (written == size && info.pfi.fi_openflags & FWRITE != 0).then(|| vnode_path(&info.pvip)).flatten()
+        (written == size && (info.pfi.fi_openflags & FWRITE != 0 || info.pvip.vip_vi.vi_type == VDIR)).then(|| vnode_path(&info.pvip)).flatten()
     }).collect()
 }
 

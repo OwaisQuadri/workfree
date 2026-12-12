@@ -1,4 +1,4 @@
-use std::{fs::{File, OpenOptions}, io::Write, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, process::{Child, Command, Output}, time::{Duration, Instant, SystemTime}};
+use std::{ffi::CString, fs::{File, OpenOptions}, io::Write, os::{fd::AsRawFd, unix::fs::{OpenOptionsExt, PermissionsExt}}, path::{Path, PathBuf}, process::{Child, Command, Output}, time::{Duration, Instant, SystemTime}};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -83,6 +83,16 @@ impl Scratch {
         Ok(())
     }
 
+    fn wait_for_empty_trash(&self) -> Res<()> {
+        let trash = self.repo.join(".git/wf-trash");
+        let started = Instant::now();
+        while std::fs::read_dir(&trash).is_ok_and(|mut entries| entries.next().is_some()) {
+            if started.elapsed() > Duration::from_secs(10) { return Err("the trash was not emptied".into()) }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.wait_for_helper_end()
+    }
+
     fn check(&self, args: &[&str]) -> Res<Output> {
         let checked_before = self.checked_at();
         let out = self.wf(args, true)?;
@@ -94,6 +104,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        let _ = Command::new("chflags").args(["-R", "nouchg"]).arg(&self.root).output();
         let _ = Command::new("chmod").args(["-R", "u+rwx"]).arg(&self.root).output();
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -110,6 +121,39 @@ fn hold_git_in(s: &Scratch, worktree: &Path) -> Res<PathBuf> {
     s.git(&s.repo, &["config", "extensions.worktreeConfig", "true"])?;
     std::fs::write(Path::new(&git_folder).join("config.worktree"), format!("[include]\n\tpath = {}\n", hold.display()))?;
     Ok(hold)
+}
+
+fn git_wrapper(s: &Scratch, body: &str) -> Res<String> {
+    let real_git = Command::new("/bin/sh").args(["-c", "command -v git"]).output()?;
+    let real_git = String::from_utf8(real_git.stdout)?.trim_end().to_owned();
+    let bin = s.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    std::fs::write(bin.join("git"), format!("#!/bin/sh\n{body}\nexec '{real_git}' \"$@\"\n"))?;
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755))?;
+    Ok(format!("{}:{}", bin.display(), std::env::var("PATH")?))
+}
+
+fn pause_git(s: &Scratch, dir: &Path, args: &str) -> Res<String> {
+    let root = s.root.display();
+    git_wrapper(s, &format!("if [ \"$(pwd -P)\" = '{}' ] && [ \"$*\" = '{args}' ]; then touch '{root}/paused'; i=0; while [ ! -e '{root}/resume' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; fi", dir.display()))
+}
+
+fn wait_for_pause(s: &Scratch, helper: &mut Child) -> Res<()> {
+    let started = Instant::now();
+    while !s.root.join("paused").exists() {
+        if started.elapsed() > Duration::from_secs(20) || helper.try_wait()?.is_some() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            return Err("git did not pause".into())
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn resume(s: &Scratch) -> Res<()> {
+    File::create(s.root.join("resume"))?;
+    Ok(())
 }
 
 fn release_hold(s: &Scratch, hold: &Path) -> Res<()> {
@@ -366,15 +410,12 @@ fn edit_of_a_deep_tracked_file_after_the_scan_passed_its_folder_keeps_the_worktr
     std::fs::write(deep.join("deep.txt"), "base")?;
     s.git(&wt, &["add", "."])?;
     s.git(&wt, &["commit", "-qm", "deep"])?;
-    fill_with_ignored_files(&deep.join("target"))?;
-    let hold = hold_git_in(&s, &wt)?;
+    let path = pause_git(&s, &wt, "rev-parse --verify -q HEAD")?;
     wait_past(Duration::from_secs(2));
-    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
-    let writer = open_when_git_reads(&hold, &mut helper)?;
-    release_hold(&s, &hold)?;
-    drop(writer);
-    std::thread::sleep(Duration::from_millis(300));
+    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).env("PATH", &path).spawn()?;
+    wait_for_pause(&s, &mut helper)?;
     std::fs::write(deep.join("deep.txt"), "edited")?;
+    resume(&s)?;
     helper.wait()?;
     assert!(wt.exists());
     assert_eq!(std::fs::read_to_string(deep.join("deep.txt"))?, "edited");
@@ -597,6 +638,119 @@ fn stopped_close_whose_path_is_taken_stays_in_trash_and_reports_once() -> TestRe
 }
 
 #[test]
+fn helper_killed_after_the_move_leaves_a_locked_worktree_that_the_next_command_restores() -> TestResult {
+    let s = Scratch::new("killed-after-move", "2s")?;
+    let wt = s.new_worktree("z")?;
+    std::fs::write(wt.join("notes.txt"), "work")?;
+    let path = git_wrapper(&s, "case \"$(pwd -P)\" in */.git/wf-trash/*) kill -9 $PPID; exit 1 ;; esac")?;
+    wait_past(Duration::from_secs(2));
+    let killed = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).env("PATH", &path).status()?;
+    assert!(!killed.success());
+    assert!(!wt.exists());
+    let locked = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
+    assert!(locked.lines().any(|line| line == "locked wf auto-close in progress") && !locked.contains("prunable"), "{locked}");
+    s.git(&s.repo, &["worktree", "prune"])?;
+    assert!(s.repo.join(".git/worktrees/z").exists());
+    s.wf(&["list"], true)?;
+    s.wait_for_empty_trash()?;
+    assert_eq!(std::fs::read_to_string(wt.join("notes.txt"))?, "work");
+    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "?? notes.txt");
+    let listed = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
+    assert!(!listed.contains("locked") && !listed.contains("prunable"), "{listed}");
+    let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert_eq!(lines, "wf: auto-close skipped z: a check stopped during the close\n");
+    Ok(())
+}
+
+#[test]
+fn stopped_close_whose_admin_folder_is_gone_is_restored_and_reported() -> TestResult {
+    let s = Scratch::new("admin-gone", "1d")?;
+    let wt = s.new_worktree("z")?;
+    std::fs::write(wt.join("notes.txt"), "work")?;
+    let tip = s.git(&s.repo, &["rev-parse", "z"])?;
+    move_into_trash(&s, &wt, "z", &tip)?;
+    std::fs::remove_dir_all(s.repo.join(".git/worktrees/z"))?;
+    s.wf(&["list"], true)?;
+    s.wait_for_empty_trash()?;
+    assert_eq!(std::fs::read_to_string(wt.join("notes.txt"))?, "work");
+    let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert_eq!(lines, "wf: auto-close skipped z: a check stopped during the close; it is no longer a git worktree\n");
+    Ok(())
+}
+
+#[test]
+fn restore_keeps_a_lock_with_another_reason() -> TestResult {
+    let s = Scratch::new("user-lock", "1d")?;
+    let wt = s.new_worktree("z")?;
+    let tip = s.git(&s.repo, &["rev-parse", "z"])?;
+    s.git(&s.repo, &["worktree", "lock", "--reason", "mine", wt.to_str().ok_or("path is not UTF-8")?])?;
+    move_into_trash(&s, &wt, "z", &tip)?;
+    s.wf(&["list"], true)?;
+    s.wait_for_empty_trash()?;
+    assert!(wt.exists());
+    assert_eq!(std::fs::read_to_string(s.repo.join(".git/worktrees/z/locked"))?, "mine\n");
+    Ok(())
+}
+
+#[test]
+fn process_with_an_open_folder_keeps_the_worktree() -> TestResult {
+    let s = Scratch::new("open-folder", "2s")?;
+    let wt = s.new_worktree("z")?;
+    std::fs::create_dir(wt.join("src"))?;
+    let tip = s.git(&s.repo, &["rev-parse", "z"])?;
+    let path = pause_git(&s, &wt, "rev-parse --verify -q HEAD")?;
+    wait_past(Duration::from_secs(2));
+    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).env("PATH", &path).spawn()?;
+    wait_for_pause(&s, &mut helper)?;
+    let folder = File::open(wt.join("src"))?;
+    resume(&s)?;
+    helper.wait()?;
+    let name = CString::new("late.txt")?;
+    let late =
+        // SAFETY: folder is an open directory descriptor and name is a NUL-terminated C string that lives until openat returns.
+        unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o644) };
+    assert!(late >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: late is a descriptor that openat returned and nothing else owns.
+    unsafe {
+        libc::close(late);
+    }
+    assert!(wt.join("src/late.txt").exists());
+    assert_eq!(s.git(&s.repo, &["rev-parse", "z"])?, tip);
+    let listed = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
+    assert!(!listed.contains("locked"), "{listed}");
+    Ok(())
+}
+
+#[test]
+fn undeletable_trash_entry_warns_once_and_does_not_block_a_new_close_of_the_same_name() -> TestResult {
+    let s = Scratch::new("undeletable", "2s")?;
+    let wt = s.new_worktree("z")?;
+    std::fs::write(wt.join("notes.txt"), "work")?;
+    assert!(Command::new("chflags").arg("uchg").arg(wt.join("notes.txt")).status()?.success());
+    wait_past(Duration::from_secs(2));
+    s.check(&["list"])?;
+    let trash = s.repo.join(".git/wf-trash");
+    let entries: Vec<PathBuf> = std::fs::read_dir(&trash)?.map(|entry| entry.map(|entry| entry.path())).collect::<Result<_, _>>()?;
+    let [entry] = entries.as_slice() else { return Err(format!("expected one trash entry: {entries:?}").into()) };
+    let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert!(lines.starts_with("wf: auto-closed z "), "{lines}");
+    assert!(lines.ends_with(&format!("\nwf: warning: could not delete {}: Operation not permitted (os error 1)\n", entry.display())), "{lines}");
+    s.wait_for_helper_end()?;
+    let new = s.new_worktree("z")?;
+    wait_past(Duration::from_secs(2));
+    s.reset_check()?;
+    s.check(&["list"])?;
+    assert!(!new.exists());
+    let again = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert!(again.starts_with("wf: auto-closed z ") && again.matches("wf: ").count() == 1, "{again}");
+    s.wait_for_helper_end()?;
+    assert!(Command::new("chflags").arg("nouchg").arg(entry.join(".delete/notes.txt")).status()?.success());
+    s.wf(&["list"], true)?;
+    s.wait_for_empty_trash()?;
+    Ok(())
+}
+
+#[test]
 fn worktree_containing_another_worktree_is_skipped() -> TestResult {
     let s = Scratch::new("contains", "2s")?;
     let outer = s.new_worktree("outer")?;
@@ -640,13 +794,7 @@ fn pending_lines_of_every_repository_print_once_with_the_folder_name_of_other_re
 fn command_output_and_exit_code_are_unchanged_and_wf_returns_while_the_helper_runs() -> TestResult {
     let s = Scratch::new("detached", "1d")?;
     let wt = s.new_worktree("feat")?;
-    let real_git = Command::new("/bin/sh").args(["-c", "command -v git"]).output()?;
-    let real_git = String::from_utf8(real_git.stdout)?.trim_end().to_owned();
-    let bin = s.root.join("bin");
-    std::fs::create_dir(&bin)?;
-    std::fs::write(bin.join("git"), format!("#!/bin/sh\ncase \"$*\" in *wf.autoClose*) sleep 5 ;; esac\nexec '{real_git}' \"$@\"\n"))?;
-    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755))?;
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+    let path = git_wrapper(&s, "case \"$*\" in *wf.autoClose*) sleep 5 ;; esac")?;
     for args in [["open", "feat"], ["open", "nope"]] {
         let expected = s.wf_command(&args, false).env("PATH", &path).output()?;
         if s.checked_at().is_some() { s.reset_check()? }
