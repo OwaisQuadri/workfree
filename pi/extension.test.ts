@@ -286,7 +286,7 @@ test("a bash command that nests too deeply is blocked instead of overflowing the
   expect(decide("bash", command).result).toMatchObject({ block: true, reason: expect.stringContaining("nests too deeply") });
 });
 
-test("every bash command gets the package's release folder first on PATH after zsh reads .zshenv", () => {
+test("a bash command that runs wf gets the package's release folder first on PATH after zsh reads .zshenv", () => {
   const decide = bashHook();
   const home = join(scratch, "zsh home");
   const stale = join(home, "stale bin");
@@ -300,7 +300,16 @@ test("every bash command gets the package's release folder first on PATH after z
   expect(execFileSync("/bin/zsh", ["-c", command], { encoding: "utf8", env })).toBe("package wf\n");
   const compound = decide("bash", "if wf status; then echo ok; fi").command;
   expect(execFileSync("/bin/zsh", ["-c", compound], { encoding: "utf8", env })).toBe("package wf\nok\n");
-  expect(decide("bash", "git status").command).toBe(`PATH='${releaseDirectory}':"$PATH"\ngit status`);
+});
+
+test("only bash commands that run wf through PATH get the PATH line", () => {
+  const decide = bashHook();
+  for (const command of ["git status", "rg wf src", 'git commit -m "wf list"', "/path/to/wf list"]) {
+    expect(decide("bash", command).command).toBe(command);
+  }
+  for (const command of ["wf list", "cd x && wf status", "env A=1 wf list"]) {
+    expect(decide("bash", command).command).toBe(`PATH='${releaseDirectory}':"$PATH"\n${command}`);
+  }
 });
 
 test("the tool runs the package's target/release/wf, puts its folder first on PATH, and fails without it", async () => {
