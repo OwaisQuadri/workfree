@@ -55,3 +55,22 @@ case ":$PATH:" in
         printf '\n    export PATH="%s:$PATH"\n\n' "$INSTALL_DIR"
         ;;
 esac
+
+HOOK='eval "$(wf init)"'
+RC="${ZDOTDIR:-$HOME}/.zshrc"
+if [ "$(basename "${SHELL:-}")" = zsh ]; then
+    if ! grep -qxF "$HOOK" "$RC" 2>/dev/null; then
+        NEWLINE=""
+        if [ -s "$RC" ] && [ -n "$(tail -c 1 "$RC")" ]; then
+            NEWLINE="
+"
+        fi
+        if { printf '%s%s\n' "$NEWLINE" "$HOOK" >> "$RC"; } 2>/dev/null; then
+            say "Added the wf shell hook to $RC. Open a new terminal to use it."
+        else
+            say "Could not write $RC. Add this line to it by hand: $HOOK"
+        fi
+    fi
+else
+    say "wf open, wf new --open and wf close change folders only in zsh. To use them, add this line to ~/.zshrc: $HOOK"
+fi

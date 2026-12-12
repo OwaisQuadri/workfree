@@ -18,11 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.s
 
 The script puts `wf` in `~/.local/bin`. If that folder is not on your `PATH`, the script shows the line to add. To use another folder, put `WF_INSTALL_DIR=<folder>` before `sh` or `./install.sh`. To build another branch or tag, put `WF_REF=<ref>` before `sh`, for example `curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | WF_REF=<ref> sh`. From a clone, `./install.sh` builds that checkout and ignores `WF_REF`.
 
-Let `wf open`, `wf new --open` and `wf close` change the directory of your shell:
-
-```zsh
-echo 'eval "$(wf init)"' >> ~/.zshrc && source ~/.zshrc
-```
+The script also adds `eval "$(wf init)"` to `~/.zshrc`, so that `wf open`, `wf new --open` and `wf close` can change the folder of your shell. This works only in zsh. After the install, open a new terminal.
 
 ## Use
 
