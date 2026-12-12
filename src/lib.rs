@@ -17,6 +17,7 @@ use thiserror::Error;
 use std::io::ErrorKind;
 
 const CHECKPOINT_MESSAGE: &str = "wf: checkpoint";
+pub const MOVED_ASIDE_PREFIX: &str = ".wf-removing-";
 
 pub struct Worktree {
     pub path: PathBuf,
@@ -534,6 +535,14 @@ impl Worktree {
     }
 
     pub fn close(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
+        self.close_guarded(worktrees, is_forced, offload_progress, false)
+    }
+
+    pub fn auto_close(&self, worktrees: &[Worktree]) -> Result<Closed, WorktreeErr> {
+        self.close_guarded(worktrees, false, None, true)
+    }
+
+    fn close_guarded(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>, is_late_change_kept: bool) -> Result<Closed, WorktreeErr> {
         if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
         if let Some(number) = self.xcslot_number() { return Err(WorktreeErr::XcslotSlot { path: self.path.clone(), number: number.to_owned() }) }
         if self.is_locked { return Err(WorktreeErr::Locked(self.path.clone())) }
@@ -551,7 +560,7 @@ impl Worktree {
         }
         let objects_before = loose_objects_size(&main.path);
         if is_forced {
-            return self.finish_close(main, None, Vec::new(), objects_before, offload_progress)
+            return self.finish_close(main, None, Vec::new(), objects_before, None, offload_progress)
         }
         if let Some(first) = folders.first() {
             return Err(WorktreeErr::NestedRepository { path: self.path.clone(), nested: first.clone() })
@@ -566,6 +575,10 @@ impl Worktree {
             return Err(WorktreeErr::CheckpointBranchInvalid { path: self.path.clone(), branch: checkpoint_branch })
         }
         let plans = repositories.iter().rev().map(|dir| self.plan_nested_checkpoint(main, dir)).collect::<Result<Vec<_>, _>>()?;
+        let started_with_storage = is_late_change_kept.then(|| {
+            let storage = self.storage_used().ok();
+            (i64::try_from(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())).unwrap_or(i64::MAX), storage)
+        });
         let mut branch_moves = Vec::new();
         for plan in plans {
             if let Some((commit, existing)) = plan.checkpoint_commit(&checkpoint_branch)? { branch_moves.push((plan, commit, existing)) }
@@ -593,12 +606,15 @@ impl Worktree {
             git(&self.path, &without_hooks(&no_hooks, &["update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), &checkpoint.commit, checkpoint.head.as_deref().unwrap_or("")]))?;
             short_sha(&self.path, &no_hooks, &checkpoint.commit)
         }).transpose()?;
-        self.finish_close(main, checkpoint, nested_checkpoints, objects_before, offload_progress)
+        self.finish_close(main, checkpoint, nested_checkpoints, objects_before, started_with_storage, offload_progress)
     }
 
-    fn finish_close(&self, main: &Worktree, checkpoint: Option<String>, nested_checkpoints: Vec<NestedCheckpoint>, objects_before: Option<u64>, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
-        let storage = self.storage_used().ok();
-        self.remove(main).map_err(|e| match &checkpoint {
+    fn finish_close(&self, main: &Worktree, checkpoint: Option<String>, nested_checkpoints: Vec<NestedCheckpoint>, objects_before: Option<u64>, started_with_storage: Option<(i64, Option<WorktreeStorage>)>, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
+        let (storage, removed) = match started_with_storage {
+            Some((close_started, storage)) => (storage, self.move_aside_unless_changed(main, close_started, checkpoint.as_deref())?.remove(main)),
+            None => (self.storage_used().ok(), self.remove(main)),
+        };
+        removed.map_err(|e| match &checkpoint {
             Some(sha) => WorktreeErr::RemoveAfterCheckpoint { sha: sha.clone(), source: Box::new(e) },
             None => e,
         })?;
@@ -824,6 +840,37 @@ impl Worktree {
             std::fs::remove_dir_all(&self.path).map_err(|e| WorktreeErr::RemoveFailed { path: self.path.clone(), source: e })?;
         }
         Ok(())
+    }
+
+    fn move_aside_unless_changed(&self, main: &Worktree, close_started: i64, checkpoint: Option<&str>) -> Result<Worktree, WorktreeErr> {
+        let moved = Worktree::new(self.path.with_file_name(format!("{MOVED_ASIDE_PREFIX}{}-{}", self.path.file_name().unwrap_or_default().to_string_lossy(), std::process::id())), None, false, false);
+        if let Err(source) = std::fs::rename(&self.path, &moved.path) {
+            return Err(self.keep(checkpoint, WorktreeErr::MoveAsideFailed { path: self.path.clone(), source, checkpoint: checkpoint.map(str::to_owned) }))
+        }
+        let reason = match moved.repair(main) {
+            Ok(()) if newest_change(std::slice::from_ref(&moved.path), close_started, true).is_ok_and(|newest| newest < close_started) => return Ok(moved),
+            Ok(()) => WorktreeErr::ChangedDuringClose { checkpoint: checkpoint.map(str::to_owned) },
+            Err(e) => match checkpoint {
+                Some(sha) => WorktreeErr::RemoveAfterCheckpoint { sha: sha.to_owned(), source: Box::new(e) },
+                None => e,
+            },
+        };
+        if std::fs::rename(&moved.path, &self.path).is_err() {
+            return Err(moved.keep(checkpoint, WorktreeErr::KeptAside { path: moved.path.clone(), reason: Box::new(reason) }))
+        }
+        let _ = self.repair(main);
+        Err(self.keep(checkpoint, reason))
+    }
+
+    fn repair(&self, main: &Worktree) -> Result<(), WorktreeErr> {
+        git(&main.path, &[OsStr::new("worktree"), OsStr::new("repair"), self.path.as_os_str()]).map(|_| ())
+    }
+
+    fn keep(&self, checkpoint: Option<&str>, reason: WorktreeErr) -> WorktreeErr {
+        if checkpoint.is_some() && let Ok(no_hooks) = no_hooks(&self.path) {
+            let _ = git(&self.path, &without_hooks(&no_hooks, &["reset", "-q"]));
+        }
+        reason
     }
 
     fn refuse_operation_in_progress(&self) -> Result<(), WorktreeErr> {
@@ -1209,6 +1256,36 @@ fn is_empty_except_ds_store(dir: &Path) -> Result<bool, WorktreeErr> {
     Ok(true)
 }
 
+#[derive(Error, Debug)]
+#[error("could not read {}: {source}", path.display())]
+pub struct ReadErr {
+    path: PathBuf,
+    #[source]
+    source: std::io::Error,
+}
+
+pub fn newest_change(roots: &[PathBuf], cutoff: i64, is_close_write_skipped: bool) -> Result<i64, ReadErr> {
+    let read_failed = |path: &Path| { let path = path.to_path_buf(); move |source| ReadErr { path, source } };
+    let mut newest = i64::MIN;
+    let mut folders = Vec::new();
+    for root in roots {
+        let metadata = std::fs::symlink_metadata(root).map_err(read_failed(root))?;
+        if !is_close_write_skipped { newest = newest.max(metadata.ctime()) }
+        if metadata.is_dir() { folders.push(root.clone()) }
+    }
+    while let Some(folder) = folders.pop() {
+        if newest >= cutoff { break }
+        for entry in std::fs::read_dir(&folder).map_err(read_failed(&folder))? {
+            let entry = entry.map_err(read_failed(&folder))?;
+            if is_close_write_skipped && entry.file_name() == ".git" { continue }
+            let metadata = entry.metadata().map_err(read_failed(&entry.path()))?;
+            newest = newest.max(metadata.ctime());
+            if metadata.is_dir() { folders.push(entry.path()) }
+        }
+    }
+    Ok(newest)
+}
+
 fn make_dirs_owner_writable(dir: &Path) {
     let Ok(metadata) = std::fs::symlink_metadata(dir) else { return };
     if !metadata.is_dir() { return }
@@ -1456,6 +1533,20 @@ pub enum WorktreeErr {
 
     #[error("{0} moved during the close")]
     BranchMoved(String),
+
+    #[error("changed during the close{}", checkpoint.as_ref().map_or(String::new(), |sha| format!("; checkpoint {sha} kept")))]
+    ChangedDuringClose { checkpoint: Option<String> },
+
+    #[error("could not move {} aside to remove it: {source}{}", path.display(), checkpoint.as_ref().map_or(String::new(), |sha| format!("; checkpoint {sha} kept")))]
+    MoveAsideFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+        checkpoint: Option<String>,
+    },
+
+    #[error("{reason}; it stays at {}", path.display())]
+    KeptAside { path: PathBuf, reason: Box<WorktreeErr> },
 
     #[error("could not measure {path}")]
     StorageMeasurementError {

@@ -1,4 +1,4 @@
-use std::{fs::{File, OpenOptions}, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, process::{Command, Output}, time::{Duration, Instant, SystemTime}};
+use std::{fs::{File, OpenOptions}, os::unix::fs::{OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, process::{Child, Command, Output}, time::{Duration, Instant, SystemTime}};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -103,6 +103,48 @@ fn wait_past(limit: Duration) {
     std::thread::sleep(limit + Duration::from_millis(1500));
 }
 
+fn hold_git_in(s: &Scratch, worktree: &Path) -> Res<PathBuf> {
+    let hold = s.root.join("hold");
+    assert!(Command::new("mkfifo").arg(&hold).status()?.success());
+    let git_folder = s.git(worktree, &["rev-parse", "--absolute-git-dir"])?;
+    s.git(&s.repo, &["config", "extensions.worktreeConfig", "true"])?;
+    std::fs::write(Path::new(&git_folder).join("config.worktree"), format!("[include]\n\tpath = {}\n", hold.display()))?;
+    Ok(hold)
+}
+
+fn release_hold(s: &Scratch, hold: &Path) -> Res<()> {
+    let empty = s.root.join("empty");
+    File::create(&empty)?;
+    std::fs::rename(&empty, hold)?;
+    Ok(())
+}
+
+fn open_when_git_reads(hold: &Path, helper: &mut Child) -> Res<File> {
+    let started = Instant::now();
+    loop {
+        match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(hold) {
+            Ok(writer) => return Ok(writer),
+            Err(_) if started.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(e.into())
+            }
+        }
+    }
+}
+
+fn fill_with_ignored_files(target: &Path) -> Res<()> {
+    for folder in 0..200 {
+        let folder = target.join(folder.to_string());
+        std::fs::create_dir_all(&folder)?;
+        for file in 0..500 {
+            File::create(folder.join(file.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn idle_worktree_auto_closes_with_checkpoint_and_next_command_prints_it() -> TestResult {
     let s = Scratch::new("idle", "2s")?;
@@ -111,6 +153,8 @@ fn idle_worktree_auto_closes_with_checkpoint_and_next_command_prints_it() -> Tes
     wait_past(Duration::from_secs(2));
     s.check(&["list"])?;
     assert!(!wt.exists());
+    assert!(std::fs::read_dir(s.root.join("repo.worktrees")).map_or(true, |mut entries| entries.next().is_none()));
+    assert_eq!(s.git(&s.repo, &["worktree", "list", "--porcelain"])?.lines().filter(|line| line.starts_with("worktree ")).count(), 1);
     assert_eq!(s.git(&s.repo, &["show", "feat:notes.txt"])?, "work");
     assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%s", "feat"])?, "wf: checkpoint");
     let sha = s.git(&s.repo, &["rev-parse", "--short", "feat"])?;
@@ -232,25 +276,10 @@ fn killed_helper_keeps_the_result_of_a_worktree_it_already_closed() -> TestResul
     let linked: Vec<PathBuf> = listed.lines().filter_map(|line| line.strip_prefix("worktree ")).skip(1).map(PathBuf::from).collect();
     let [first, second] = linked.as_slice() else { return Err("expected two linked worktrees".into()) };
     let first_name = first.file_name().ok_or("no name")?.to_str().ok_or("name is not UTF-8")?;
-    let hold = s.root.join("hold");
-    assert!(Command::new("mkfifo").arg(&hold).status()?.success());
-    let second_git_folder = s.git(second, &["rev-parse", "--absolute-git-dir"])?;
-    s.git(&s.repo, &["config", "extensions.worktreeConfig", "true"])?;
-    std::fs::write(Path::new(&second_git_folder).join("config.worktree"), format!("[include]\n\tpath = {}\n", hold.display()))?;
+    let hold = hold_git_in(&s, second)?;
     wait_past(Duration::from_secs(2));
     let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
-    let started = Instant::now();
-    let writer = loop {
-        match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&hold) {
-            Ok(writer) => break writer,
-            Err(_) if started.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => {
-                let _ = helper.kill();
-                let _ = helper.wait();
-                return Err(e.into())
-            }
-        }
-    };
+    let writer = open_when_git_reads(&hold, &mut helper)?;
     helper.kill()?;
     helper.wait()?;
     drop(writer);
@@ -265,36 +294,12 @@ fn killed_helper_keeps_the_result_of_a_worktree_it_already_closed() -> TestResul
 fn wf_open_during_the_scan_of_a_running_helper_keeps_the_worktree() -> TestResult {
     let s = Scratch::new("open-during-scan", "2s")?;
     let big = s.new_worktree("big")?;
-    let target = big.join("target");
-    for folder in 0..200 {
-        let folder = target.join(folder.to_string());
-        std::fs::create_dir_all(&folder)?;
-        for file in 0..500 {
-            File::create(folder.join(file.to_string()))?;
-        }
-    }
-    let hold = s.root.join("hold");
-    assert!(Command::new("mkfifo").arg(&hold).status()?.success());
-    let big_git_folder = s.git(&big, &["rev-parse", "--absolute-git-dir"])?;
-    s.git(&s.repo, &["config", "extensions.worktreeConfig", "true"])?;
-    std::fs::write(Path::new(&big_git_folder).join("config.worktree"), format!("[include]\n\tpath = {}\n", hold.display()))?;
+    fill_with_ignored_files(&big.join("target"))?;
+    let hold = hold_git_in(&s, &big)?;
     wait_past(Duration::from_secs(2));
     let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
-    let started = Instant::now();
-    let writer = loop {
-        match OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&hold) {
-            Ok(writer) => break writer,
-            Err(_) if started.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => {
-                let _ = helper.kill();
-                let _ = helper.wait();
-                return Err(e.into())
-            }
-        }
-    };
-    let empty = s.root.join("empty");
-    File::create(&empty)?;
-    std::fs::rename(&empty, &hold)?;
+    let writer = open_when_git_reads(&hold, &mut helper)?;
+    release_hold(&s, &hold)?;
     drop(writer);
     let opened = s.wf(&["open", "big"], false)?;
     let is_helper_running = helper.try_wait()?.is_none();
@@ -302,6 +307,71 @@ fn wf_open_during_the_scan_of_a_running_helper_keeps_the_worktree() -> TestResul
     assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
     assert!(is_helper_running);
     assert!(big.exists());
+    Ok(())
+}
+
+#[test]
+fn edit_of_a_deep_tracked_file_after_the_scan_passed_its_folder_keeps_the_worktree() -> TestResult {
+    let s = Scratch::new("deep-edit", "2s")?;
+    let wt = s.new_worktree("deep")?;
+    let deep = wt.join("src/a/b");
+    std::fs::create_dir_all(&deep)?;
+    std::fs::write(deep.join("deep.txt"), "base")?;
+    s.git(&wt, &["add", "."])?;
+    s.git(&wt, &["commit", "-qm", "deep"])?;
+    fill_with_ignored_files(&deep.join("target"))?;
+    let hold = hold_git_in(&s, &wt)?;
+    wait_past(Duration::from_secs(2));
+    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
+    let writer = open_when_git_reads(&hold, &mut helper)?;
+    release_hold(&s, &hold)?;
+    drop(writer);
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(deep.join("deep.txt"), "edited")?;
+    helper.wait()?;
+    assert!(wt.exists());
+    assert_eq!(std::fs::read_to_string(deep.join("deep.txt"))?, "edited");
+    Ok(())
+}
+
+#[test]
+fn edit_after_the_checkpoint_keeps_the_worktree_with_only_that_edit_uncommitted() -> TestResult {
+    let s = Scratch::new("late-edit", "2s")?;
+    let wt = s.new_worktree("late")?;
+    std::fs::write(wt.join("notes.txt"), "work")?;
+    let checkpoint_index = PathBuf::from(s.git(&wt, &["rev-parse", "--absolute-git-dir"])?).join("wf-checkpoint-index");
+    let hold = hold_git_in(&s, &wt)?;
+    wait_past(Duration::from_secs(2));
+    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
+    let started = Instant::now();
+    let mut is_checkpoint_started = false;
+    let mut is_edited = false;
+    while helper.try_wait()?.is_none() {
+        if started.elapsed() > Duration::from_secs(60) {
+            helper.kill()?;
+            helper.wait()?;
+            return Err("the auto-close helper did not finish".into())
+        }
+        let Ok(writer) = OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&hold) else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue
+        };
+        let is_checkpoint_index_present = checkpoint_index.exists();
+        if is_checkpoint_started && !is_checkpoint_index_present && !is_edited {
+            std::fs::write(wt.join("notes.txt"), "late")?;
+            is_edited = true;
+        }
+        is_checkpoint_started |= is_checkpoint_index_present;
+        drop(writer);
+    }
+    release_hold(&s, &hold)?;
+    assert!(is_edited);
+    assert_eq!(std::fs::read_to_string(wt.join("notes.txt"))?, "late");
+    assert_eq!(s.git(&s.repo, &["show", "late:notes.txt"])?, "work");
+    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, " M notes.txt");
+    let sha = s.git(&s.repo, &["rev-parse", "--short", "late"])?;
+    let skipped = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert!(skipped.contains(&format!("wf: auto-close skipped late: changed during the close; checkpoint {sha} kept")), "{skipped}");
     Ok(())
 }
 

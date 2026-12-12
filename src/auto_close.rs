@@ -1,8 +1,8 @@
-use std::{collections::HashMap, ffi::{CStr, OsStr}, fs::{File, OpenOptions, create_dir_all}, os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, SystemTime}};
+use std::{collections::HashMap, ffi::{CStr, OsStr}, fs::{File, OpenOptions, create_dir_all}, os::unix::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, SystemTime}};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use workfree_rust::Worktree;
+use workfree_rust::{MOVED_ASIDE_PREFIX, ReadErr, Worktree, newest_change};
 
 use crate::{describe_close, record_close, support_file};
 
@@ -22,12 +22,8 @@ enum AutoCloseErr {
     #[error("could not encode the auto-close state: {0}")]
     Encode(#[from] serde_json::Error),
 
-    #[error("could not read {}: {source}", path.display())]
-    Read {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error(transparent)]
+    Read(#[from] ReadErr),
 
     #[error("could not find the git folder of {}", .0.display())]
     NoGitFolder(PathBuf),
@@ -188,12 +184,13 @@ fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
         if wt.is_main() || wt.is_locked() || state.repos.get(repo).is_some_and(|repo_state| repo_state.skipped.contains_key(&wt.path)) { continue }
         let Ok(path) = wt.path.canonicalize() else { continue };
         let is_busy = |cwds: &[PathBuf]| cwds.iter().any(|cwd| cwd.starts_with(&path));
-        if path.parent() != Some(folder.as_path()) || is_busy(&cwds) { continue }
+        if path.parent() != Some(folder.as_path()) || path.file_name().is_some_and(|name| name.as_bytes().starts_with(MOVED_ASIDE_PREFIX.as_bytes())) || is_busy(&cwds) { continue }
+        let walk_started = i64::try_from(self::now()).unwrap_or(i64::MAX);
         let refused = match idle_seconds(&path, now, cutoff) {
             Ok((idle, _)) if idle < limit => continue,
             Ok((idle, roots)) => {
-                if process_cwds().is_none_or(|cwds| is_busy(&cwds)) || roots.iter().any(|root| !std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.ctime() <= cutoff)) { continue }
-                match wt.close(&wts, false, None) {
+                if process_cwds().is_none_or(|cwds| is_busy(&cwds)) || !newest_change(&roots, walk_started, false).is_ok_and(|newest| newest < walk_started) { continue }
+                match wt.auto_close(&wts) {
                     Ok(closed) => {
                         state.add_pending(file, repo, format!("auto-closed {} · idle {}", describe_close(&wt.name(), &closed), format_idle(idle)));
                         if let Err(e) = record_close(repo.to_path_buf(), wt.path.clone(), wt.branch.clone(), &closed, false) {
@@ -214,34 +211,13 @@ fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
 fn idle_seconds(worktree: &Path, now: u64, cutoff: i64) -> Result<(u64, [PathBuf; 2]), AutoCloseErr> {
     let git_folder = git_folder(worktree).ok_or_else(|| AutoCloseErr::NoGitFolder(worktree.to_path_buf()))?;
     let roots = [worktree.to_path_buf(), git_folder];
-    let newest = newest_change(&roots, cutoff)?;
+    let newest = newest_change(&roots, cutoff, false)?;
     Ok((u64::try_from(newest).map_or(now, |newest| now.saturating_sub(newest)), roots))
 }
 
 fn git_folder(worktree: &Path) -> Option<PathBuf> {
     let out = Command::new("git").current_dir(worktree).env_remove("GIT_CONFIG").args(["rev-parse", "--absolute-git-dir"]).output().ok()?;
     out.status.success().then(|| PathBuf::from(OsStr::from_bytes(out.stdout.trim_ascii_end())))
-}
-
-fn newest_change(roots: &[PathBuf], cutoff: i64) -> Result<i64, AutoCloseErr> {
-    let read_failed = |path: &Path| { let path = path.to_path_buf(); move |source| AutoCloseErr::Read { path, source } };
-    let mut newest = i64::MIN;
-    let mut folders = Vec::new();
-    for root in roots {
-        let metadata = std::fs::symlink_metadata(root).map_err(read_failed(root))?;
-        newest = newest.max(metadata.ctime());
-        if metadata.is_dir() { folders.push(root.clone()) }
-    }
-    while let Some(folder) = folders.pop() {
-        if newest >= cutoff { break }
-        for entry in std::fs::read_dir(&folder).map_err(read_failed(&folder))? {
-            let entry = entry.map_err(read_failed(&folder))?;
-            let metadata = entry.metadata().map_err(read_failed(&entry.path()))?;
-            newest = newest.max(metadata.ctime());
-            if metadata.is_dir() { folders.push(entry.path()) }
-        }
-    }
-    Ok(newest)
 }
 
 fn process_cwds() -> Option<Vec<PathBuf>> {
