@@ -1,0 +1,185 @@
+use std::{path::{Path, PathBuf}, process::{Command, Output}};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const WROTE: &str = "wf: wrote .wf-ignore (edit or delete it)";
+
+fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let out = Command::new("git").current_dir(dir).args(args).output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into())
+    }
+    Ok(out.stdout)
+}
+
+fn repo(name: &str, tracked: &[(&str, &str)]) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("wf-test-wf-ignore-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("repo"))?;
+    let root = root.canonicalize()?;
+    let repo = root.join("repo");
+    git(&repo, &["init", "-q"])?;
+    for (path, content) in tracked {
+        write(&repo, path, content)?;
+    }
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "c"])?;
+    Ok((root, repo))
+}
+
+fn write(dir: &Path, path: &str, content: &str) -> std::io::Result<()> {
+    let path = dir.join(path);
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)? }
+    std::fs::write(path, content)
+}
+
+fn wf_new(root: &Path, repo: &Path, name: &str) -> Result<(Output, PathBuf), Box<dyn std::error::Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(repo).env("HOME", root).args(["new", name]).output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into())
+    }
+    Ok((out, root.join("repo.worktrees").join(name)))
+}
+
+fn wrote(out: &Output) -> bool {
+    String::from_utf8_lossy(&out.stderr).lines().any(|line| line == WROTE)
+}
+
+#[test]
+fn wf_new_writes_only_sections_whose_marker_exists_and_uses_them() -> TestResult {
+    let (root, repo) = repo("sections", &[("pyproject.toml", ""), ("CMakeLists.txt", ""), ("Cargo.toml", ""), ("src/main.rs", "fn main() {}")])?;
+    write(&repo, ".venv/bin/python", "")?;
+    write(&repo, "CMakeFiles/x", "")?;
+    let (out, wt) = wf_new(&root, &repo, "feat")?;
+    let written = std::fs::read_to_string(repo.join(".wf-ignore"));
+    let is_venv_copied = wt.join(".venv").exists();
+    let is_cmake_files_copied = wt.join("CMakeFiles").exists();
+    let status = git(&repo, &["status", "--porcelain", "--", ".wf-ignore"]);
+    std::fs::remove_dir_all(&root)?;
+    let written = written?;
+    assert!(wrote(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(written.starts_with("# wf: folders not copied into new worktrees. Edit freely; an empty file copies everything.\n"), "{written}");
+    let patterns: Vec<&str> = written.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).collect();
+    assert_eq!(patterns, [".venv/", "venv/", "CMakeCache.txt", "CMakeFiles/"]);
+    assert!(!is_venv_copied);
+    assert!(!is_cmake_files_copied);
+    assert_eq!(status?, b"?? .wf-ignore\n");
+    Ok(())
+}
+
+#[test]
+fn wf_new_writes_no_wf_ignore_without_marker() -> TestResult {
+    let (root, repo) = repo("no-marker", &[("README.md", "")])?;
+    let (out, _) = wf_new(&root, &repo, "feat")?;
+    let is_written = repo.join(".wf-ignore").exists();
+    std::fs::remove_dir_all(&root)?;
+    assert!(!is_written);
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    Ok(())
+}
+
+#[test]
+fn wf_new_never_overwrites_existing_wf_ignore() -> TestResult {
+    let (root, repo) = repo("existing", &[("pyproject.toml", "")])?;
+    write(&repo, ".wf-ignore", "/cache/\n")?;
+    write(&repo, "cache/x", "")?;
+    write(&repo, ".venv/bin/python", "")?;
+    let (out, wt) = wf_new(&root, &repo, "feat")?;
+    let kept = std::fs::read_to_string(repo.join(".wf-ignore"));
+    let is_cache_copied = wt.join("cache").exists();
+    let is_venv_copied = wt.join(".venv/bin/python").exists();
+    std::fs::remove_dir_all(&root)?;
+    assert!(!wrote(&out));
+    assert_eq!(kept?, "/cache/\n");
+    assert!(!is_cache_copied);
+    assert!(is_venv_copied);
+    Ok(())
+}
+
+#[test]
+fn wf_new_copies_everything_with_comment_only_wf_ignore_and_keeps_it() -> TestResult {
+    let (root, repo) = repo("comment-only", &[("pyproject.toml", "")])?;
+    write(&repo, ".wf-ignore", "# opted out\n")?;
+    write(&repo, ".venv/bin/python", "")?;
+    let (out, wt) = wf_new(&root, &repo, "feat")?;
+    let kept = std::fs::read_to_string(repo.join(".wf-ignore"));
+    let is_venv_copied = wt.join(".venv/bin/python").exists();
+    std::fs::remove_dir_all(&root)?;
+    assert!(!wrote(&out));
+    assert_eq!(kept?, "# opted out\n");
+    assert!(is_venv_copied);
+    Ok(())
+}
+
+#[test]
+fn wf_new_finds_flutter_marker_in_subfolder() -> TestResult {
+    let (root, repo) = repo("flutter", &[("Pillars/muslim_plus/pubspec.yaml", "")])?;
+    write(&repo, "Pillars/muslim_plus/ios/Flutter/Generated.xcconfig", "")?;
+    let (out, wt) = wf_new(&root, &repo, "feat")?;
+    let written = std::fs::read_to_string(repo.join(".wf-ignore"));
+    let is_generated_copied = wt.join("Pillars/muslim_plus/ios/Flutter/Generated.xcconfig").exists();
+    std::fs::remove_dir_all(&root)?;
+    let written = written?;
+    assert!(wrote(&out));
+    assert!(written.contains("\n**/ios/Flutter/Generated.xcconfig\n**/ios/Flutter/flutter_export_environment.sh\n"), "{written}");
+    assert!(!is_generated_copied);
+    Ok(())
+}
+
+#[test]
+fn wf_new_writes_rust_rule_only_when_tracked_source_compiles_in_its_path() -> TestResult {
+    let (root, repo) = repo("rust", &[("Cargo.toml", ""), ("src/main.rs", "fn main() {}")])?;
+    write(&repo, "tests/untracked.rs", "const BIN: &str = env!(\"CARGO_BIN_EXE_wf\");")?;
+    let (first, _) = wf_new(&root, &repo, "first")?;
+    let is_written_for_untracked = repo.join(".wf-ignore").exists();
+    write(&repo, "build.rs", "const DIR: &str = env!(\"CARGO_MANIFEST_DIR\");")?;
+    git(&repo, &["add", "build.rs"])?;
+    write(&repo, "target/debug/x", "")?;
+    let (second, wt) = wf_new(&root, &repo, "second")?;
+    let written = std::fs::read_to_string(repo.join(".wf-ignore"));
+    let is_target_copied = wt.join("target").exists();
+    std::fs::remove_dir_all(&root)?;
+    let written = written?;
+    assert!(!wrote(&first));
+    assert!(!is_written_for_untracked);
+    assert!(wrote(&second));
+    assert!(written.ends_with("\n/target/\n"), "{written}");
+    assert!(!is_target_copied);
+    Ok(())
+}
+
+#[test]
+fn wf_ignore_that_matches_nothing_inside_folder_clones_it_whole() -> TestResult {
+    let (root, repo) = repo("whole-clone", &[("README.md", "")])?;
+    write(&repo, ".wf-ignore", "skipme/\n/deep/a/b/anchored.txt\n")?;
+    write(&repo, "node_modules/pkg/lib/index.js", "index")?;
+    let set = Command::new("xattr").args(["-w", "com.workfree.test", "whole"]).arg(repo.join("node_modules")).status()?;
+    let (_, wt) = wf_new(&root, &repo, "feat")?;
+    let copied = std::fs::read_to_string(wt.join("node_modules/pkg/lib/index.js"));
+    let folder_attribute = Command::new("xattr").args(["-p", "com.workfree.test"]).arg(wt.join("node_modules")).output();
+    std::fs::remove_dir_all(&root)?;
+    assert!(set.success());
+    assert_eq!(copied?, "index");
+    assert_eq!(folder_attribute?.stdout, b"whole\n");
+    Ok(())
+}
+
+#[test]
+fn wf_ignore_skips_ignored_paths_inside_deep_folder() -> TestResult {
+    let (root, repo) = repo("deep", &[("README.md", "")])?;
+    write(&repo, ".wf-ignore", "skipme/\n/deep/a/b/anchored.txt\n")?;
+    write(&repo, "deep/a/b/kept.txt", "kept")?;
+    write(&repo, "deep/a/b/anchored.txt", "")?;
+    write(&repo, "deep/a/b/c/skipme/x", "")?;
+    let (_, wt) = wf_new(&root, &repo, "feat")?;
+    let kept = std::fs::read_to_string(wt.join("deep/a/b/kept.txt"));
+    let is_anchored_copied = wt.join("deep/a/b/anchored.txt").exists();
+    let is_skipme_copied = wt.join("deep/a/b/c/skipme").exists();
+    let is_c_copied = wt.join("deep/a/b/c").is_dir();
+    std::fs::remove_dir_all(&root)?;
+    assert_eq!(kept?, "kept");
+    assert!(!is_anchored_copied);
+    assert!(!is_skipme_copied);
+    assert!(is_c_copied);
+    Ok(())
+}

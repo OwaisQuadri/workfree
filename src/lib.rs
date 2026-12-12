@@ -1,6 +1,9 @@
 use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::Sender}, time::{Duration, Instant}};
 
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+mod wf_ignore;
+
+pub use wf_ignore::DefaultWfIgnoreErr;
+use wf_ignore::WfIgnore;
 use std::fs::FileType;
 
 use dispatch2::DispatchQueue;
@@ -892,14 +895,6 @@ impl Worktree {
         Ok(Some(Checkpoint { commit: commit.trim_end().to_owned(), head: head.map(str::to_owned) }))
     }
 
-    fn wf_ignore(&self) -> Result<Gitignore, WorktreeErr> {
-        let wf_ignore_path = self.path.join(".wf-ignore");
-        if !wf_ignore_path.exists() { return Ok(Gitignore::empty()) }
-        let mut builder = GitignoreBuilder::new(&self.path);
-        if let Some(e) = builder.add(&wf_ignore_path) { return Err(WorktreeErr::WfIgnoreInvalid(e)) }
-        builder.build().map_err(WorktreeErr::WfIgnoreInvalid)
-    }
-
     fn nested<'a>(&self, wts: &'a [Worktree]) -> Vec<&'a Path> {
         wts.iter()
             .map(|wt| wt.path.as_path())
@@ -908,7 +903,7 @@ impl Worktree {
     }
 
     fn replicate(&self, target: &Path, wts: &[Worktree]) -> Result<bool, WorktreeErr> {
-        let wf_ignore = self.wf_ignore()?;
+        let wf_ignore = WfIgnore::load(&self.path)?;
         let ls_files = git(&self.path, &["ls-files", "-s", "-z"])?;
         let submodules: Vec<&Path> = index_entries(&ls_files)
             .filter(|(meta, _)| meta.starts_with(b"160000 "))
@@ -938,7 +933,7 @@ impl Worktree {
     }
 
     fn check_out_branch(&self, target: &Path, wts: &[Worktree]) -> Result<bool, WorktreeErr> {
-        let wf_ignore = self.wf_ignore()?;
+        let wf_ignore = WfIgnore::load(&self.path)?;
         let nested = self.nested(wts);
         git(target, &["read-tree", "HEAD"])?;
         git(target, &["read-tree", "-m", "-u", "HEAD"])?;
@@ -1011,7 +1006,7 @@ impl Worktree {
             let rel = Path::new(OsStr::from_bytes(path.strip_suffix(b"/").unwrap_or(path)));
             let src = self.path.join(rel);
             let file_type = std::fs::symlink_metadata(&src).map_err(|e| WorktreeErr::CopyFailed { path: src.clone(), source: e })?.file_type();
-            if wf_ignore.matched_path_or_any_parents(&src, file_type.is_dir()).is_ignore() || nested.iter().any(|wt| src.starts_with(wt)) { continue }
+            if wf_ignore.matcher.matched_path_or_any_parents(&src, file_type.is_dir()).is_ignore() || nested.iter().any(|wt| src.starts_with(wt)) { continue }
             let is_parent_blocked = rel.ancestors()
                 .skip(1)
                 .filter(|ancestor| !ancestor.as_os_str().is_empty())
@@ -1027,23 +1022,23 @@ impl Worktree {
     }
 }
 
-fn replicate_dir(src_dir: &Path, dst_dir: &Path, wf_ignore: &Gitignore, nested: &[&Path], is_root: bool, is_cloned: &mut bool) -> Result<(), WorktreeErr> {
+fn replicate_dir(src_dir: &Path, dst_dir: &Path, wf_ignore: &WfIgnore, nested: &[&Path], is_root: bool, is_cloned: &mut bool) -> Result<(), WorktreeErr> {
     let copy_failed = |path: &Path, e: std::io::Error| WorktreeErr::CopyFailed { path: path.to_path_buf(), source: e };
     for entry in std::fs::read_dir(src_dir).map_err(|e| copy_failed(src_dir, e))? {
         let entry = entry.map_err(|e| copy_failed(src_dir, e))?;
         let src = entry.path();
         if is_root && entry.file_name() == ".git" { continue }
         let file_type = entry.file_type().map_err(|e| copy_failed(&src, e))?;
-        if wf_ignore.matched(&src, file_type.is_dir()).is_ignore() || nested.contains(&src.as_path()) { continue }
+        if wf_ignore.matcher.matched(&src, file_type.is_dir()).is_ignore() || nested.contains(&src.as_path()) { continue }
         replicate_entry(&src, &dst_dir.join(entry.file_name()), file_type, wf_ignore, nested, is_cloned)?;
     }
     Ok(())
 }
 
-fn replicate_entry(src: &Path, dst: &Path, file_type: FileType, wf_ignore: &Gitignore, nested: &[&Path], is_cloned: &mut bool) -> Result<(), WorktreeErr> {
+fn replicate_entry(src: &Path, dst: &Path, file_type: FileType, wf_ignore: &WfIgnore, nested: &[&Path], is_cloned: &mut bool) -> Result<(), WorktreeErr> {
     let copy_failed = |path: &Path, e: std::io::Error| WorktreeErr::CopyFailed { path: path.to_path_buf(), source: e };
     if file_type.is_dir() {
-        let is_whole_clonable = wf_ignore.is_empty() && !nested.iter().any(|path| path.starts_with(src));
+        let is_whole_clonable = !nested.iter().any(|path| path.starts_with(src)) && !wf_ignore.may_match_below(src);
         if is_whole_clonable {
             match clone_file(src, dst) {
                 Ok(()) => return Ok(()),

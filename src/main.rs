@@ -244,7 +244,16 @@ fn main() -> ExitCode {
         Command::New { name, is_opening } => {
             let created = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
-                .and_then(|cwd| Worktree::create(&cwd, name.as_deref()));
+                .and_then(|cwd| {
+                    if let Some(main) = Worktree::list(Some(&cwd))?.iter().find(|wt| wt.is_main()) {
+                        match main.write_default_wf_ignore() {
+                            Ok(true) => eprintln!("wf: wrote .wf-ignore (edit or delete it)"),
+                            Ok(false) => {}
+                            Err(e) => eprintln!("wf: could not write .wf-ignore: {e}"),
+                        }
+                    }
+                    Worktree::create(&cwd, name.as_deref())
+                });
             match created {
                 Ok((wt, is_cloned)) => {
                     if let Ok(wts) = Worktree::list(Some(&wt.path)) {

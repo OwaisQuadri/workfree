@@ -1,0 +1,5 @@
+# wf: folders not copied into new worktrees. Edit freely; an empty file copies everything.
+# If you delete this file, the next wf new writes it again.
+
+# Rust: the build bakes in the main checkout's path through env!
+/target/
