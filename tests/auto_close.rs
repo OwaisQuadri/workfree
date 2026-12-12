@@ -376,6 +376,79 @@ fn edit_after_the_checkpoint_keeps_the_worktree_with_only_that_edit_uncommitted(
 }
 
 #[test]
+fn process_entering_the_worktree_after_the_checkpoint_starts_keeps_the_worktree() -> TestResult {
+    let s = Scratch::new("entered", "2s")?;
+    let wt = s.new_worktree("entered")?;
+    std::fs::write(wt.join("notes.txt"), "work")?;
+    let checkpoint_index = PathBuf::from(s.git(&wt, &["rev-parse", "--absolute-git-dir"])?).join("wf-checkpoint-index");
+    let hold = hold_git_in(&s, &wt)?;
+    wait_past(Duration::from_secs(2));
+    let mut helper = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).spawn()?;
+    let started = Instant::now();
+    let mut shell: Option<Child> = None;
+    while helper.try_wait()?.is_none() {
+        if started.elapsed() > Duration::from_secs(60) {
+            helper.kill()?;
+            helper.wait()?;
+            return Err("the auto-close helper did not finish".into())
+        }
+        let Ok(writer) = OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&hold) else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue
+        };
+        if shell.is_none() && checkpoint_index.exists() {
+            shell = Some(Command::new("sleep").arg("60").current_dir(&wt).spawn()?);
+        }
+        drop(writer);
+    }
+    release_hold(&s, &hold)?;
+    if let Some(mut shell) = shell {
+        let _ = shell.kill();
+        let _ = shell.wait();
+    } else {
+        return Err("the checkpoint did not start".into())
+    }
+    assert_eq!(std::fs::read_to_string(wt.join("notes.txt"))?, "work");
+    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "");
+    let sha = s.git(&s.repo, &["rev-parse", "--short", "entered"])?;
+    let skipped = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert!(skipped.contains(&format!("wf: auto-close skipped entered: opened during the close; checkpoint {sha} kept")), "{skipped}");
+    Ok(())
+}
+
+#[test]
+fn worktree_left_moved_aside_by_a_stopped_close_is_restored_with_its_checkpoint() -> TestResult {
+    let s = Scratch::new("stopped", "2s")?;
+    let mut moved = Vec::new();
+    for (name, is_repaired) in [("repaired", true), ("unrepaired", false)] {
+        let wt = s.new_worktree(name)?;
+        std::fs::write(wt.join("notes.txt"), name)?;
+        s.git(&wt, &["add", "-A"])?;
+        s.git(&wt, &["commit", "-qm", "wf: checkpoint"])?;
+        s.git(&wt, &["read-tree", "HEAD~1"])?;
+        let aside = wt.with_file_name(format!(".wf-removing-{name}-1"));
+        std::fs::rename(&wt, &aside)?;
+        if is_repaired {
+            s.git(&s.repo, &["worktree", "repair", aside.to_str().ok_or("path is not UTF-8")?])?;
+        }
+        moved.push((name, wt));
+    }
+    wait_past(Duration::from_secs(2));
+    s.check(&["list"])?;
+    let listed = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
+    let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    for (name, wt) in &moved {
+        assert!(listed.contains(&format!("worktree {}\n", wt.display())), "{listed}");
+        assert_eq!(std::fs::read_to_string(wt.join("notes.txt"))?, *name);
+        assert_eq!(s.git(wt, &["status", "--porcelain"])?, "");
+        assert_eq!(lines.matches(&format!("wf: auto-close skipped {name}: a check stopped during the close; checkpoint kept\n")).count(), 1, "{lines}");
+    }
+    assert!(!listed.contains("prunable"), "{listed}");
+    assert!(!lines.contains("auto-closed"), "{lines}");
+    Ok(())
+}
+
+#[test]
 fn pending_lines_of_every_repository_print_once_with_the_folder_name_of_other_repositories() -> TestResult {
     let s = Scratch::new("pending", "1d")?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();

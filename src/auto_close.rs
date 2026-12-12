@@ -9,6 +9,7 @@ use crate::{describe_close, record_close, support_file};
 const CHECK_INTERVAL_SECONDS: u64 = 60 * 60;
 const DEFAULT_LIMIT: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const OFF_VARIABLE: &str = "WF_NO_AUTO_CLOSE";
+const OPENED_FILE: &str = "wf-opened";
 
 #[derive(Error, Debug)]
 enum AutoCloseErr {
@@ -127,9 +128,20 @@ fn print_pending(current: Option<&Path>, file: &Path) {
 }
 
 pub fn mark_active(worktree: &Path) {
-    if let Some(git_folder) = git_folder(worktree) && let Ok(folder) = File::open(git_folder) {
+    let Some(git_folder) = git_folder(worktree) else { return };
+    if let Ok(folder) = File::open(&git_folder) {
         let _ = folder.set_modified(SystemTime::now());
     }
+    if let Ok(opened) = OpenOptions::new().create(true).append(true).open(git_folder.join(OPENED_FILE)) {
+        let _ = opened.set_modified(SystemTime::now());
+    }
+}
+
+fn is_opened_since(git_folder: &Path, since: i64) -> bool {
+    std::fs::metadata(git_folder.join(OPENED_FILE)).and_then(|metadata| metadata.modified()).ok()
+        .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|modified| i64::try_from(modified.as_secs()).ok())
+        .is_some_and(|modified| modified >= since)
 }
 
 pub fn start_helper(repo: &Path) {
@@ -169,14 +181,36 @@ fn limit(repo: &Path) -> Result<Option<Duration>, AutoCloseErr> {
     }
 }
 
+fn restore_stopped_closes(main: &Worktree, folder: &Path, repo: &Path, state: &mut State, file: &Path, now: u64) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    let mut restored = Vec::new();
+    for moved in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        if state.repos.get(repo).is_some_and(|repo_state| repo_state.skipped.contains_key(&moved)) { continue }
+        let Some((name, path, reason)) = main.restore_stopped_close(&moved) else { continue };
+        if path == moved {
+            state.repos.entry(repo.to_path_buf()).or_default().skipped.insert(moved, now);
+        } else {
+            restored.push(path);
+        }
+        state.add_pending(file, repo, format!("auto-close skipped {name}: {reason}"));
+    }
+    restored
+}
+
 fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
+    let Ok(wts) = Worktree::list(Some(repo)) else { return };
+    let Some(main) = wts.iter().find(|wt| wt.is_main()) else { return };
+    let Some(folder) = main.worktrees_folder().and_then(|folder| folder.canonicalize().ok()) else { return };
+    let restored = restore_stopped_closes(main, &folder, repo, state, file, now);
     let limit = match limit(repo) {
         Ok(Some(limit)) => limit.as_secs().max(1),
         Ok(None) => return,
         Err(e) => return state.add_pending(file, repo, format!("auto-close is off: {e}")),
     };
-    let Ok(wts) = Worktree::list(Some(repo)) else { return };
-    let Some(folder) = wts.iter().find(|wt| wt.is_main()).and_then(Worktree::worktrees_folder).and_then(|folder| folder.canonicalize().ok()) else { return };
+    let wts = if restored.is_empty() { wts } else {
+        let Ok(wts) = Worktree::list(Some(repo)) else { return };
+        wts
+    };
     let Some(cwds) = process_cwds() else { return };
     let cutoff = i64::try_from(now.saturating_sub(limit)).unwrap_or(i64::MAX);
     state.repos.entry(repo.to_path_buf()).or_default().skipped.retain(|path, skipped_at| path.exists() && now.saturating_sub(*skipped_at) < limit);
@@ -184,13 +218,17 @@ fn close_idle(repo: &Path, state: &mut State, file: &Path, now: u64) {
         if wt.is_main() || wt.is_locked() || state.repos.get(repo).is_some_and(|repo_state| repo_state.skipped.contains_key(&wt.path)) { continue }
         let Ok(path) = wt.path.canonicalize() else { continue };
         let is_busy = |cwds: &[PathBuf]| cwds.iter().any(|cwd| cwd.starts_with(&path));
-        if path.parent() != Some(folder.as_path()) || path.file_name().is_some_and(|name| name.as_bytes().starts_with(MOVED_ASIDE_PREFIX.as_bytes())) || is_busy(&cwds) { continue }
+        if path.parent() != Some(folder.as_path()) || path.file_name().is_some_and(|name| name.as_bytes().starts_with(MOVED_ASIDE_PREFIX.as_bytes())) || restored.contains(&path) || is_busy(&cwds) { continue }
         let walk_started = i64::try_from(self::now()).unwrap_or(i64::MAX);
         let refused = match idle_seconds(&path, now, cutoff) {
             Ok((idle, _)) if idle < limit => continue,
             Ok((idle, roots)) => {
-                if process_cwds().is_none_or(|cwds| is_busy(&cwds)) || !newest_change(&roots, walk_started, false).is_ok_and(|newest| newest < walk_started) { continue }
-                match wt.auto_close(&wts) {
+                if process_cwds().is_none_or(|cwds| is_busy(&cwds)) || !newest_change(&roots, walk_started, false).is_ok_and(|newest| newest < walk_started) || is_opened_since(&roots[1], walk_started) { continue }
+                let is_opened = |moved: &Path| {
+                    let moved = moved.canonicalize().unwrap_or_else(|_| moved.to_path_buf());
+                    process_cwds().is_none_or(|cwds| cwds.iter().any(|cwd| cwd.starts_with(&moved) || cwd.starts_with(&path))) || is_opened_since(&roots[1], walk_started)
+                };
+                match wt.auto_close(&wts, &is_opened) {
                     Ok(closed) => {
                         state.add_pending(file, repo, format!("auto-closed {} · idle {}", describe_close(&wt.name(), &closed), format_idle(idle)));
                         if let Err(e) = record_close(repo.to_path_buf(), wt.path.clone(), wt.branch.clone(), &closed, false) {

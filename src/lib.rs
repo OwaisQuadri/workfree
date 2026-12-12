@@ -19,6 +19,8 @@ use std::io::ErrorKind;
 const CHECKPOINT_MESSAGE: &str = "wf: checkpoint";
 pub const MOVED_ASIDE_PREFIX: &str = ".wf-removing-";
 
+pub type OpenedCheck<'a> = dyn Fn(&Path) -> bool + 'a;
+
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: Option<String>,
@@ -535,14 +537,14 @@ impl Worktree {
     }
 
     pub fn close(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
-        self.close_guarded(worktrees, is_forced, offload_progress, false)
+        self.close_guarded(worktrees, is_forced, offload_progress, None)
     }
 
-    pub fn auto_close(&self, worktrees: &[Worktree]) -> Result<Closed, WorktreeErr> {
-        self.close_guarded(worktrees, false, None, true)
+    pub fn auto_close(&self, worktrees: &[Worktree], is_opened: &OpenedCheck<'_>) -> Result<Closed, WorktreeErr> {
+        self.close_guarded(worktrees, false, None, Some(is_opened))
     }
 
-    fn close_guarded(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>, is_late_change_kept: bool) -> Result<Closed, WorktreeErr> {
+    fn close_guarded(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>, is_opened: Option<&OpenedCheck<'_>>) -> Result<Closed, WorktreeErr> {
         if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
         if let Some(number) = self.xcslot_number() { return Err(WorktreeErr::XcslotSlot { path: self.path.clone(), number: number.to_owned() }) }
         if self.is_locked { return Err(WorktreeErr::Locked(self.path.clone())) }
@@ -575,9 +577,9 @@ impl Worktree {
             return Err(WorktreeErr::CheckpointBranchInvalid { path: self.path.clone(), branch: checkpoint_branch })
         }
         let plans = repositories.iter().rev().map(|dir| self.plan_nested_checkpoint(main, dir)).collect::<Result<Vec<_>, _>>()?;
-        let started_with_storage = is_late_change_kept.then(|| {
+        let started_with_storage = is_opened.map(|is_opened| {
             let storage = self.storage_used().ok();
-            (i64::try_from(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())).unwrap_or(i64::MAX), storage)
+            (i64::try_from(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())).unwrap_or(i64::MAX), storage, is_opened)
         });
         let mut branch_moves = Vec::new();
         for plan in plans {
@@ -609,9 +611,9 @@ impl Worktree {
         self.finish_close(main, checkpoint, nested_checkpoints, objects_before, started_with_storage, offload_progress)
     }
 
-    fn finish_close(&self, main: &Worktree, checkpoint: Option<String>, nested_checkpoints: Vec<NestedCheckpoint>, objects_before: Option<u64>, started_with_storage: Option<(i64, Option<WorktreeStorage>)>, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
+    fn finish_close(&self, main: &Worktree, checkpoint: Option<String>, nested_checkpoints: Vec<NestedCheckpoint>, objects_before: Option<u64>, started_with_storage: Option<(i64, Option<WorktreeStorage>, &OpenedCheck<'_>)>, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
         let (storage, removed) = match started_with_storage {
-            Some((close_started, storage)) => (storage, self.move_aside_unless_changed(main, close_started, checkpoint.as_deref())?.remove(main)),
+            Some((close_started, storage, is_opened)) => (storage, self.move_aside_unless_changed(main, close_started, is_opened, checkpoint.as_deref())?.remove(main)),
             None => (self.storage_used().ok(), self.remove(main)),
         };
         removed.map_err(|e| match &checkpoint {
@@ -842,14 +844,15 @@ impl Worktree {
         Ok(())
     }
 
-    fn move_aside_unless_changed(&self, main: &Worktree, close_started: i64, checkpoint: Option<&str>) -> Result<Worktree, WorktreeErr> {
+    fn move_aside_unless_changed(&self, main: &Worktree, close_started: i64, is_opened: &OpenedCheck<'_>, checkpoint: Option<&str>) -> Result<Worktree, WorktreeErr> {
         let moved = Worktree::new(self.path.with_file_name(format!("{MOVED_ASIDE_PREFIX}{}-{}", self.path.file_name().unwrap_or_default().to_string_lossy(), std::process::id())), None, false, false);
         if let Err(source) = std::fs::rename(&self.path, &moved.path) {
             return Err(self.keep(checkpoint, WorktreeErr::MoveAsideFailed { path: self.path.clone(), source, checkpoint: checkpoint.map(str::to_owned) }))
         }
         let reason = match moved.repair(main) {
-            Ok(()) if newest_change(std::slice::from_ref(&moved.path), close_started, true).is_ok_and(|newest| newest < close_started) => return Ok(moved),
-            Ok(()) => WorktreeErr::ChangedDuringClose { checkpoint: checkpoint.map(str::to_owned) },
+            Ok(()) if !newest_change(std::slice::from_ref(&moved.path), close_started, true).is_ok_and(|newest| newest < close_started) => WorktreeErr::ChangedDuringClose { checkpoint: checkpoint.map(str::to_owned) },
+            Ok(()) if is_opened(&moved.path) => WorktreeErr::OpenedDuringClose { checkpoint: checkpoint.map(str::to_owned) },
+            Ok(()) => return Ok(moved),
             Err(e) => match checkpoint {
                 Some(sha) => WorktreeErr::RemoveAfterCheckpoint { sha: sha.to_owned(), source: Box::new(e) },
                 None => e,
@@ -860,6 +863,21 @@ impl Worktree {
         }
         let _ = self.repair(main);
         Err(self.keep(checkpoint, reason))
+    }
+
+    pub fn restore_stopped_close(&self, moved: &Path) -> Option<(String, PathBuf, WorktreeErr)> {
+        let (name, _) = moved.file_name()?.to_str()?.strip_prefix(MOVED_ASIDE_PREFIX)?.rsplit_once('-')?;
+        let original = moved.with_file_name(name);
+        let is_restored = std::fs::symlink_metadata(&original).is_err() && std::fs::rename(moved, &original).is_ok();
+        let wt = Worktree::new(if is_restored { original } else { moved.to_path_buf() }, None, false, false);
+        let _ = wt.repair(self);
+        let is_checkpoint_kept = no_hooks(&wt.path).is_ok_and(|no_hooks| {
+            git(&wt.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "log", "-1", "--no-show-signature", "--format=%B", "HEAD"])).is_ok_and(|message| message.trim_ascii_end() == CHECKPOINT_MESSAGE.as_bytes())
+                && git(&wt.path, &without_hooks(&no_hooks, &["reset", "-q"])).is_ok()
+        });
+        let reason = WorktreeErr::StoppedDuringClose { is_checkpoint_kept };
+        let reason = if is_restored { reason } else { WorktreeErr::KeptAside { path: wt.path.clone(), reason: Box::new(reason) } };
+        Some((name.to_owned(), wt.path, reason))
     }
 
     fn repair(&self, main: &Worktree) -> Result<(), WorktreeErr> {
@@ -1536,6 +1554,12 @@ pub enum WorktreeErr {
 
     #[error("changed during the close{}", checkpoint.as_ref().map_or(String::new(), |sha| format!("; checkpoint {sha} kept")))]
     ChangedDuringClose { checkpoint: Option<String> },
+
+    #[error("opened during the close{}", checkpoint.as_ref().map_or(String::new(), |sha| format!("; checkpoint {sha} kept")))]
+    OpenedDuringClose { checkpoint: Option<String> },
+
+    #[error("a check stopped during the close{}", if *is_checkpoint_kept { "; checkpoint kept" } else { "" })]
+    StoppedDuringClose { is_checkpoint_kept: bool },
 
     #[error("could not move {} aside to remove it: {source}{}", path.display(), checkpoint.as_ref().map_or(String::new(), |sha| format!("; checkpoint {sha} kept")))]
     MoveAsideFailed {
