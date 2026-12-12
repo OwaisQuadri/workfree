@@ -277,6 +277,26 @@ fn offload_frees_nothing_while_another_worktree_holds_index_lock() -> TestResult
 }
 
 #[test]
+fn offload_keeps_objects_an_unfinished_cherry_pick_still_needs() -> TestResult {
+    let s = Scratch::new("cherry-pick", true)?;
+    let wt = s.worktree("m1")?;
+    s.commit_file(&wt, "a", "m1")?;
+    std::fs::create_dir(wt.join("dir"))?;
+    s.commit_file(&wt, "dir/d", "d")?;
+    let tree = s.git(&wt, &["rev-parse", "m1^{tree}"])?;
+    s.commit_file(&s.repo, "a", "main")?;
+    assert!(s.git(&s.repo, &["cherry-pick", "m1~2..m1"]).is_err());
+    s.wf(&["close", "-o", "m1"])?;
+    assert_eq!(s.sha(&s.repo, "refs/heads/m1"), None);
+    assert!(s.is_present(&tree));
+    std::fs::write(s.repo.join("a"), "resolved")?;
+    s.git(&s.repo, &["add", "a"])?;
+    s.git(&s.repo, &["-c", "core.editor=true", "cherry-pick", "--continue"])?;
+    assert_eq!(s.git(&s.repo, &["show", "HEAD:dir/d"])?, "d");
+    Ok(())
+}
+
+#[test]
 fn offload_pushes_no_tags_when_push_follow_tags_is_set() -> TestResult {
     let s = Scratch::new("follow-tags", true)?;
     let wt = s.worktree("feat")?;

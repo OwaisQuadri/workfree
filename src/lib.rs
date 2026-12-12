@@ -122,9 +122,17 @@ fn loose_objects_size(dir: &Path) -> Option<u64> {
     std::str::from_utf8(kib).ok()?.parse::<u64>().ok()?.checked_mul(1024)
 }
 
+fn is_in_any_git_dir(common: &Path, names: &[&str]) -> bool {
+    let is_present = |dir: &Path| names.iter().any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok());
+    is_present(common) || std::fs::read_dir(common.join("worktrees")).is_ok_and(|entries| entries.flatten().any(|entry| is_present(&entry.path())))
+}
+
 fn is_index_locked(common: &Path) -> bool {
-    let is_locked = |dir: &Path| std::fs::symlink_metadata(dir.join("index.lock")).is_ok();
-    is_locked(common) || std::fs::read_dir(common.join("worktrees")).is_ok_and(|entries| entries.flatten().any(|entry| is_locked(&entry.path())))
+    is_in_any_git_dir(common, &["index.lock"])
+}
+
+fn is_operation_in_progress(common: &Path) -> bool {
+    is_in_any_git_dir(common, &["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_HEAD", "AUTO_MERGE", "sequencer", "rebase-merge", "rebase-apply", "BISECT_LOG"])
 }
 
 pub struct NestedCheckpoint {
@@ -693,14 +701,14 @@ impl Worktree {
                 Some((sha, (path, (m.mtime(), m.mtime_nsec()))))
             })
             .collect();
-        if candidates.is_empty() || is_index_locked(&common) { return Ok(()) }
+        if candidates.is_empty() || is_index_locked(&common) || is_operation_in_progress(&common) { return Ok(()) }
         let unreachable = git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "prune", "--dry-run", "--expire=now"]))?;
         for line in unreachable.split(|b| *b == b'\n') {
             let Some(space) = line.iter().position(|b| *b == b' ') else { continue };
             let (sha, kind) = (&line[..space], &line[space + 1..]);
             let Some((path, mtime)) = candidates.get(sha) else { continue };
             if kind == b"commit" { continue }
-            if is_index_locked(&common) { return Ok(()) }
+            if is_index_locked(&common) || is_operation_in_progress(&common) { return Ok(()) }
             if std::fs::symlink_metadata(path).is_ok_and(|m| (m.mtime(), m.mtime_nsec()) == *mtime) {
                 let _ = std::fs::remove_file(path);
             }
