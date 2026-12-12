@@ -11,7 +11,7 @@ bun install --frozen-lockfile
 
 ## Checks
 
-CI runs these checks on macOS. Run them before you send a change:
+Run these checks on macOS before you open a pull request:
 
 ```zsh
 RUSTFLAGS=-Dwarnings cargo build --locked
