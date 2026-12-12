@@ -232,21 +232,6 @@ fn main() -> ExitCode {
             print!("{}", include_str!("init.zsh"));
         }
 
-        Command::Watch { command } => {
-            match command {
-                WatchSubcommand::On => {
-
-                }
-                WatchSubcommand::Off => {
-
-                }
-                WatchSubcommand::Status => {
-
-                }
-            }
-
-        }
-
         Command::Config { command } => {
             match command {
                 ConfigSubcommand::Set { key: _, value: _ } => {

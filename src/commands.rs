@@ -43,11 +43,6 @@ pub enum Command {
         /// The ID of the target worktree
         id: String
     },
-    /// Schedule cleanup based on an idle time-limit (default 24h, default on)
-    Watch {
-        #[command(subcommand)]
-        command: WatchSubcommand
-    },
     /// Get or set user-configurable properties
     Config {
         #[command(subcommand)]
@@ -73,14 +68,4 @@ pub enum ConfigSubcommand {
     },
     /// Open the file that controls the configuration for the current repository
     Open
-}
-
-#[derive(Subcommand)]
-pub enum WatchSubcommand {
-    /// start watching this repository or worktree
-    On,
-    /// stop watching this repository or worktree
-    Off,
-    /// To check if the current repository is being watched
-    Status
 }
