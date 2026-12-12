@@ -597,13 +597,13 @@ impl Worktree {
         let deadline = Instant::now() + budget;
         let no_hooks = no_hooks(&self.path)?;
         let branch_ref = format!("refs/heads/{branch}");
-        let Ok(tip) = git(&self.path, &without_hooks(&no_hooks, &["rev-parse", "--verify", "-q", &format!("{branch_ref}^{{commit}}")])) else { return Ok(None) };
+        let Ok(tip) = git(&self.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "rev-parse", "--verify", "-q", &format!("{branch_ref}^{{commit}}")])) else { return Ok(None) };
         let tip = String::from_utf8(tip).map_err(|_| WorktreeErr::DecodeError)?.trim_end().to_owned();
         let kept = |pushed_to: Option<String>, reason: KeptReason| Ok(Some(Offload::Kept { pushed_to, reason }));
         let Some(remote) = self.push_remote(&no_hooks, &branch_ref)? else { return kept(None, KeptReason::NoRemote) };
         if self.is_default_branch(&no_hooks, &remote, branch) { return kept(None, KeptReason::DefaultBranch(remote)) }
         let tracking_ref = format!("refs/remotes/{remote}/{branch}");
-        let is_tracked = git(&self.path, &without_hooks(&no_hooks, &["merge-base", "--is-ancestor", &tip, &tracking_ref])).is_ok();
+        let is_tracked = git(&self.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", &tip, &tracking_ref])).is_ok();
         let is_on_remote = is_tracked && {
             progress(&format!("checking {remote}…"));
             match self.is_on_remote(&no_hooks, &remote, &branch_ref, &tip, deadline) {
@@ -653,7 +653,7 @@ impl Worktree {
         };
         let suffix = format!("\t{branch_ref}");
         let server_tip = listed.status.success().then(|| String::from_utf8_lossy(&listed.stdout).lines().find_map(|line| line.strip_suffix(&suffix).map(str::to_owned))).flatten();
-        Ok(server_tip.is_some_and(|server_tip| git(&self.path, &without_hooks(no_hooks, &["merge-base", "--is-ancestor", tip, &server_tip])).is_ok()))
+        Ok(server_tip.is_some_and(|server_tip| git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", tip, &server_tip])).is_ok()))
     }
 
     fn push_branch(&self, remote: &str, branch: &str, tip: &str, deadline: Instant) -> Result<(), KeptReason> {
@@ -675,7 +675,7 @@ impl Worktree {
         let current = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", branch_ref]))?;
         if current.trim_ascii_end() != tip.as_bytes() { return Err(WorktreeErr::BranchMoved(branch_ref.to_owned())) }
         let branch = branch_ref.trim_start_matches("refs/heads/");
-        git(&self.path, &without_hooks(no_hooks, &["branch", "-D", branch]))?;
+        git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "branch", "-D", branch]))?;
         git(&self.path, &without_hooks(no_hooks, &["update-ref", "-d", tracking_ref]))?;
         Ok(())
     }

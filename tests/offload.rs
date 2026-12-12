@@ -349,3 +349,31 @@ fn offload_cleanup_in_partial_clone_fetches_nothing_from_server() -> TestResult 
     s.git(&s.repo, &["fsck", "--no-progress"])?;
     Ok(())
 }
+
+#[test]
+fn offload_server_ahead_in_partial_clone_fetches_nothing() -> TestResult {
+    let s = Scratch::new("partial-ahead", true)?;
+    s.git(&s.origin, &["config", "uploadpack.allowFilter", "true"])?;
+    s.git(&s.repo, &["switch", "-q", "-c", "feat"])?;
+    let tip = s.commit_file(&s.repo, "b", "b")?;
+    s.git(&s.repo, &["push", "-q", "origin", "feat"])?;
+    let ahead = s.git(&s.repo, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "ahead"])?;
+    let seed = s.root.join("seed");
+    std::fs::rename(&s.repo, &seed)?;
+    s.git(&s.root, &["clone", "-q", "--filter=blob:none", &format!("file://{}", s.origin.display()), "repo"])?;
+    s.git(&seed, &["push", "-q", "origin", &format!("{ahead}:refs/heads/feat")])?;
+    let wt = s.root.join("feat");
+    s.git(&s.repo, &["worktree", "add", "-q", &wt.display().to_string(), "feat"])?;
+    let calls = s.root.join("upload-pack-calls");
+    let upload_pack = format!("echo call >> '{0}'; test $(wc -l < '{0}') -gt 1 && sleep 30; git-upload-pack", calls.display());
+    s.git(&s.repo, &["config", "remote.origin.uploadpack", &upload_pack])?;
+    let started = std::time::Instant::now();
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&calls)?.lines().count(), 1, "{stderr}");
+    assert_eq!(stderr.lines().last(), Some("wf: kept branch feat: origin/feat has commits that feat does not have"), "{stderr}");
+    assert_eq!(s.sha(&s.repo, "refs/heads/feat"), Some(tip));
+    assert_eq!(s.sha(&s.origin, "feat").as_deref(), Some(ahead.as_str()));
+    assert!(s.git(&s.repo, &["--no-lazy-fetch", "cat-file", "-e", &ahead]).is_err());
+    Ok(())
+}
