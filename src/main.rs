@@ -353,7 +353,12 @@ fn main() -> ExitCode {
             match found {
                 Ok(path) => {
                     auto_close::mark_active(&path);
-                    println!("{}", path.display());
+                    if path.is_dir() {
+                        println!("{}", path.display());
+                    } else {
+                        eprintln!("wf: {}", WorktreeErr::NoWorktreeMatch(id.clone()));
+                        code = ExitCode::FAILURE;
+                    }
                 }
                 Err(e) => {
                     eprintln!("wf: {e}");
