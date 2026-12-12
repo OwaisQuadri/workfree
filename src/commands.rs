@@ -50,4 +50,8 @@ pub enum Command {
     },
     #[command(about = "Print the shell integration that lets `wf open`, `wf new --open`, and `wf close` change directory")]
     Init,
+    #[command(hide = true)]
+    AutoClose {
+        repo: std::path::PathBuf
+    },
 }

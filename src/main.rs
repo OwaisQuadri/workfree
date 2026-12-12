@@ -1,3 +1,4 @@
+mod auto_close;
 mod commands;
 
 use commands::*;
@@ -196,6 +197,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // time measurement start
     let now = Instant::now();
+    let auto_close_repo = if matches!(cli.command, Command::AutoClose { .. }) { None } else { auto_close::repo_due_for_check() };
 
     match &cli.command {
 
@@ -359,6 +361,12 @@ fn main() -> ExitCode {
         Command::Init => {
             print!("{}", include_str!("init.zsh"));
         }
+
+        Command::AutoClose { repo } => auto_close::run_helper(repo),
+    }
+
+    if let Some(repo) = auto_close_repo {
+        auto_close::start_helper(&repo);
     }
 
     // time measurement end

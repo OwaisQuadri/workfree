@@ -321,7 +321,7 @@ test("new then close a worktree in a temporary repository with the binary that p
     registerTool(tool: ToolDefinition) { tools.push(tool); },
     on() {},
     async exec(command: string, args: string[], options?: { cwd?: string }): Promise<ExecResult> {
-      const child = Bun.spawn([command, ...args], { cwd: options?.cwd, env: { ...process.env, HOME: wfHome }, stdout: "pipe", stderr: "pipe" });
+      const child = Bun.spawn([command, ...args], { cwd: options?.cwd, env: { ...process.env, HOME: wfHome, WF_NO_AUTO_CLOSE: "1" }, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
       return { stdout, stderr, code, killed: false, truncated: false };
     },

@@ -69,7 +69,7 @@ impl Scratch {
     }
 
     fn wf(&self, args: &[&str]) -> Res<(Output, String)> {
-        let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&self.repo).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").args(args).output()?;
+        let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&self.repo).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").env("WF_NO_AUTO_CLOSE", "1").args(args).output()?;
         let stderr = String::from_utf8(out.stderr.clone())?;
         assert!(out.status.success(), "{stderr}");
         Ok((out, stderr))

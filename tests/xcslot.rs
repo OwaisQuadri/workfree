@@ -15,7 +15,7 @@ fn wf(root: &Path, args: &[&str]) -> std::io::Result<Output> {
 }
 
 fn wf_in(root: &Path, dir: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(dir).env("HOME", root.join("home")).args(args).output()
+    Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(dir).env("HOME", root.join("home")).env("WF_NO_AUTO_CLOSE", "1").args(args).output()
 }
 
 fn slot_and_plain_worktrees(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {

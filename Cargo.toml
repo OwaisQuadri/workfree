@@ -13,6 +13,7 @@ dispatch2 = "0.3.1"
 objc2-core-foundation = { version = "0.3.2", features = ["CFArray", "CFString"] }
 objc2-core-services = { version = "0.3.2", features = ["std", "FSEvents", "libc", "dispatch2"], default-features = false }
 ignore = { version = "0.4.35", default-features = false }
+humantime = "2.4.0"
 
 [[bin]]
 name = "wf"
