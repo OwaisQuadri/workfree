@@ -82,7 +82,7 @@ fn reclaimed_line(reclaimed: Option<Reclaimed>) -> String {
     match reclaimed {
         Some(reclaimed) if reclaimed.count > 0 => {
             let noun = if reclaimed.count == 1 { "worktree" } else { "worktrees" };
-            format!("{} {noun} closed since {} · {} reclaimed", reclaimed.count, format_date(reclaimed.since), format_bytes(reclaimed.freed))
+            format!("{} {noun} closed · {} reclaimed (tracked since {})", reclaimed.count, format_bytes(reclaimed.freed), format_date(reclaimed.since))
         }
         _ => "no worktrees closed yet".to_owned(),
     }
