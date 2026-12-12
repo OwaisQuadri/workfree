@@ -1,0 +1,32 @@
+---
+name: wf
+description: Use when a task needs a separate git checkout, such as parallel work on another branch, a risky experiment, or a review of a branch without changes to the current checkout, or when the user mentions wf, workfree, or worktrees. Skip work on one branch in the current checkout.
+---
+
+# wf
+
+`wf` makes git worktrees as APFS copy-on-write clones. A new checkout uses almost no disk space and keeps build products.
+
+## When to create a worktree
+- The user asks for parallel work, or for work on another branch while the current checkout has changes.
+- The work is an experiment that you may discard.
+Otherwise, work in the current checkout.
+
+## Use
+- Create: wf tool, action `new`, `name` = branch name. Omit `name` to get a generated `wf/<id>` branch. The name of an existing branch checks out that branch.
+- Open an existing worktree again: action `open`, `name` = branch or folder name.
+- To see all worktrees and their sizes, run `wf list` in bash. To see the space saved, run `wf status` in bash.
+
+## Work inside it
+Pi does not change directory. Use the absolute path that the wf tool returns:
+- read, edit and write: give paths under it.
+- bash: run `cd <path> && <command>`.
+To run a whole session in that checkout, the user starts Pi in it.
+
+## Close
+- Action `close`, with `name`. wf commits uncommitted work as a checkpoint commit, then removes the checkout.
+- `offload: true` also pushes the branch to its remote, so the work becomes visible there. Then it deletes the local branch and frees its objects.
+- Set `offload` when you finished the work or pushed it for review, and you do not need the local copy. A close without `offload` keeps the branch locally.
+- Leave `force` unset. It deletes uncommitted work, and the tool asks the user to approve it. Set it only when the user tells you to discard the work.
+- Close only the worktrees that you created in this task, or that the user names.
+- The tool refuses to close the worktree that this session runs in.

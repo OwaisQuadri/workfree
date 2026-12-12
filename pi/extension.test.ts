@@ -1,0 +1,232 @@
+import type { ExecResult, ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { buildCommand, registerWorkfree, toolName } from "./extension.ts";
+
+type Call = { command: string; args: string[]; cwd?: string };
+type Handler = (event: unknown, ctx: unknown) => unknown;
+
+const scratch = mkdtempSync(join(tmpdir(), "wfpipkg-"));
+const builtPackage = join(scratch, "package");
+const unbuiltPackage = join(scratch, "un built's");
+const releaseDirectory = join(builtPackage, "target", "release");
+const bin = join(releaseDirectory, "wf");
+let originalPath: string | undefined;
+
+beforeAll(() => {
+  mkdirSync(releaseDirectory, { recursive: true });
+  mkdirSync(unbuiltPackage, { recursive: true });
+  writeFileSync(bin, "");
+});
+
+afterAll(() => {
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  originalPath = process.env.PATH;
+});
+
+afterEach(() => {
+  process.env.PATH = originalPath;
+});
+
+function ok(stdout = "", stderr = ""): ExecResult {
+  return { stdout, stderr, code: 0, killed: false, truncated: false };
+}
+
+function fixture({ packageRoot = builtPackage, isApproved = true, hasUI = true }: { packageRoot?: string; isApproved?: boolean; hasUI?: boolean } = {}) {
+  const tools: ToolDefinition[] = [];
+  const handlers = new Map<string, Handler>();
+  const calls: Call[] = [];
+  const confirmations: string[] = [];
+  const responses = new Map<string, ExecResult>();
+  const pi = {
+    registerTool(tool: ToolDefinition) { tools.push(tool); },
+    registerCommand() { throw new Error("no commands"); },
+    on(name: string, handler: Handler) { handlers.set(name, handler); },
+    async exec(command: string, args: string[], options?: { cwd?: string }) {
+      calls.push({ command, args, cwd: options?.cwd });
+      return responses.get([command, ...args].join(" ")) ?? responses.get(args[0]) ?? responses.get(command) ?? ok();
+    },
+  };
+  registerWorkfree(pi as unknown as ExtensionAPI, { packageRoot });
+  const ctx = {
+    cwd: "/repo",
+    hasUI,
+    ui: { confirm: async (title: string) => { confirmations.push(title); return isApproved; } },
+  };
+  const tool = tools[0];
+  const run = (input: Record<string, unknown>) => tool.execute("call", input, undefined, undefined, ctx as unknown as ExtensionToolContext);
+  const wfCalls = () => calls.filter((call) => call.command === bin);
+  return { tools, handlers, calls, wfCalls, confirmations, responses, ctx, run };
+}
+
+function text(result: { content: { type: string; text?: string }[] }): string {
+  return result.content.map((part) => part.text ?? "").join("\n");
+}
+
+test("registers one wf tool with new, open and close and a tool_call handler, and no commands", () => {
+  const f = fixture();
+  expect(f.tools.map((tool) => tool.name)).toEqual([toolName]);
+  expect(JSON.stringify(f.tools[0].parameters)).toContain('"enum":["new","open","close"]');
+  expect(f.handlers.has("tool_call")).toBe(true);
+});
+
+test("new runs wf new --open with an optional name in the session directory or repo", async () => {
+  const f = fixture();
+  f.responses.set("new", ok("/w/r.worktrees/x\n"));
+  await f.run({ action: "new" });
+  await f.run({ action: "new", name: "feature" });
+  await f.run({ action: "new", repo: "/other" });
+  expect(f.wfCalls()).toEqual([
+    { command: bin, args: ["new", "--open"], cwd: "/repo" },
+    { command: bin, args: ["new", "--open", "--", "feature"], cwd: "/repo" },
+    { command: bin, args: ["new", "--open"], cwd: "/other" },
+  ]);
+});
+
+test("new returns the absolute path and how to work in it", async () => {
+  const f = fixture();
+  f.responses.set("new", ok("/w/r.worktrees/x\n"));
+  const result = await f.run({ action: "new" });
+  expect(text(result)).toContain("/w/r.worktrees/x");
+  expect(text(result)).toContain("use absolute paths with read/edit/write and prefix bash commands with cd '/w/r.worktrees/x' &&");
+  expect(result.details).toEqual({ action: "new", path: "/w/r.worktrees/x" });
+});
+
+test("open and close without a name fail before wf runs", async () => {
+  const f = fixture();
+  await expect(f.run({ action: "open" })).rejects.toThrow("open needs a name");
+  await expect(f.run({ action: "close" })).rejects.toThrow("close needs a name");
+  expect(f.wfCalls()).toEqual([]);
+});
+
+test("offload and force with new or open fail before wf runs", async () => {
+  const f = fixture();
+  await expect(f.run({ action: "new", offload: true })).rejects.toThrow("only to close");
+  await expect(f.run({ action: "open", name: "x", force: true })).rejects.toThrow("only to close");
+  expect(f.wfCalls()).toEqual([]);
+});
+
+test("close with offload passes --offload", async () => {
+  const f = fixture();
+  f.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
+  await f.run({ action: "close", name: "x", offload: true });
+  expect(f.wfCalls().map((call) => call.args)).toEqual([["open", "--", "x"], ["close", "--offload", "--", "x"]]);
+});
+
+test("close of the worktree that holds the session directory is refused", async () => {
+  const f = fixture();
+  f.ctx.cwd = "/w/r.worktrees/x/src";
+  f.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
+  await expect(f.run({ action: "close", name: "x" })).rejects.toThrow("This Pi session runs in /w/r.worktrees/x");
+  expect(f.wfCalls().map((call) => call.args[0])).toEqual(["open"]);
+});
+
+test("close with force needs the user to approve", async () => {
+  const approved = fixture({ isApproved: true });
+  approved.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
+  await approved.run({ action: "close", name: "x", force: true });
+  expect(approved.wfCalls().at(-1)?.args).toEqual(["close", "--force", "--", "x"]);
+
+  const declined = fixture({ isApproved: false });
+  declined.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
+  await expect(declined.run({ action: "close", name: "x", force: true })).rejects.toThrow("force needs the user to approve");
+  expect(declined.wfCalls().map((call) => call.args[0])).toEqual(["open"]);
+
+  const headless = fixture({ hasUI: false });
+  headless.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
+  await expect(headless.run({ action: "close", name: "x", force: true })).rejects.toThrow("force needs the user to approve");
+  expect(headless.confirmations).toEqual([]);
+  expect(headless.wfCalls().map((call) => call.args[0])).toEqual(["open"]);
+});
+
+test("a failing wf throws its stderr, and warnings on success reach the result", async () => {
+  const f = fixture();
+  f.responses.set("open", { ...ok(), code: 1, stderr: "wf: no worktree matches y\n" });
+  await expect(f.run({ action: "open", name: "y" })).rejects.toThrow("wf: no worktree matches y");
+  f.responses.set("new", ok("/w/r.worktrees/x\n", "wf: warning: this disk cannot make copy-on-write clones\n"));
+  expect(text(await f.run({ action: "new" }))).toContain("wf: warning: this disk cannot make copy-on-write clones");
+});
+
+test("bash calls of wf new, open and close are blocked; wf list, wf status and other tools pass", () => {
+  const hook = fixture().handlers.get("tool_call");
+  const decide = (toolName: string, command: string) => hook?.({ type: "tool_call", toolName, toolCallId: "c", input: { command } }, {});
+  for (const command of ["wf close -f x", "cd /a && wf new", "wf open x", "echo wf new"]) {
+    expect(decide("bash", command)).toMatchObject({ block: true });
+  }
+  for (const command of ["wf list", "wf status -a"]) {
+    expect(decide("bash", command)).toBeUndefined();
+  }
+  expect(decide("read", "wf close x")).toBeUndefined();
+});
+
+test("the tool runs the package's target/release/wf, puts its folder first on PATH, and fails without it", async () => {
+  const unbuilt = fixture({ packageRoot: unbuiltPackage });
+  await expect(unbuilt.run({ action: "new" })).rejects.toThrow(
+    `wf is not built. Run this, then try again:\ncd '${scratch}/un built'\\''s' && cargo build --release --locked`,
+  );
+  expect(unbuilt.calls).toEqual([]);
+  expect(process.env.PATH?.split(":")).not.toContain(join(unbuiltPackage, "target", "release"));
+
+  const built = fixture();
+  expect(process.env.PATH?.split(":")[0]).toBe(releaseDirectory);
+  await built.run({ action: "new" });
+  expect(built.calls.map((call) => call.command)).toEqual([bin]);
+});
+
+test("the build command enters the package root in zsh and runs the manifest's pi.compile", () => {
+  const [enter, compile] = buildCommand(unbuiltPackage).split(" && ");
+  expect(execFileSync("/bin/zsh", ["-c", `${enter} && pwd`], { encoding: "utf8" })).toBe(`${unbuiltPackage}\n`);
+  const manifest: { pi: { compile: string[] } } = JSON.parse(readFileSync(join(dirname(import.meta.dir), "package.json"), "utf8"));
+  expect(compile).toBe(manifest.pi.compile.join(" "));
+});
+
+test("new then close a worktree in a temporary repository with the binary that pi.compile builds", async () => {
+  const packageRoot = dirname(import.meta.dir);
+  const manifest: { pi: { compile: string[] } } = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
+  const [compiler, ...compileArgs] = manifest.pi.compile;
+  execFileSync(compiler, compileArgs, { cwd: packageRoot, stdio: "ignore" });
+
+  const integration = join(scratch, "integration");
+  rmSync(integration, { recursive: true, force: true });
+  const repo = join(integration, "repo");
+  mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.txt"), "a\n");
+  git("add", "a.txt");
+  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a");
+
+  const wfHome = join(integration, "home");
+  mkdirSync(wfHome);
+  const tools: ToolDefinition[] = [];
+  const pi = {
+    registerTool(tool: ToolDefinition) { tools.push(tool); },
+    on() {},
+    async exec(command: string, args: string[], options?: { cwd?: string }): Promise<ExecResult> {
+      const child = Bun.spawn([command, ...args], { cwd: options?.cwd, env: { ...process.env, HOME: wfHome }, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      return { stdout, stderr, code, killed: false, truncated: false };
+    },
+  };
+  registerWorkfree(pi as unknown as ExtensionAPI, { packageRoot });
+  const ctx = { cwd: repo, hasUI: false, ui: { confirm: async () => false } } as unknown as ExtensionToolContext;
+  const run = (input: Record<string, unknown>) => tools[0].execute("call", input, undefined, undefined, ctx);
+  try {
+    const created = await run({ action: "new", name: "pi-test" });
+    const path = created.details as { path: string };
+    expect(path.path).toEndWith(join("repo.worktrees", "pi-test"));
+    expect(existsSync(path.path)).toBe(true);
+    writeFileSync(join(path.path, "dirty.txt"), "dirty\n");
+    const closed = await run({ action: "close", name: "pi-test" });
+    expect(existsSync(path.path)).toBe(false);
+    expect(text(closed)).toContain("checkpoint");
+  } finally {
+    rmSync(integration, { recursive: true, force: true });
+  }
+}, 600_000);

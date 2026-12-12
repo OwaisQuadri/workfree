@@ -1,0 +1,26 @@
+{
+  "name": "pi-workfree",
+  "private": true,
+  "type": "module",
+  "pi": {
+    "extensions": ["./pi/extension.ts"],
+    "skills": ["./pi/skills"],
+    "compile": ["cargo", "build", "--release", "--locked"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@types/bun": "*",
+    "typebox": "*",
+    "typescript": "*"
+  },
+  "scripts": {
+    "test": "bun test pi",
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}
