@@ -14,7 +14,7 @@ Requires macOS with APFS, git 2.44 or newer, and Rust to build (the install scri
 curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | sh
 ```
 
-The script puts `wf` in `~/.local/bin`. If that folder is not on your `PATH`, the script shows the line to add. To use another folder, set `WF_INSTALL_DIR`. To build another branch or tag, set `WF_REF`. From a clone, run `./install.sh` to build that checkout.
+The script puts `wf` in `~/.local/bin`. If that folder is not on your `PATH`, the script shows the line to add. To use another folder, put `WF_INSTALL_DIR=<folder>` before `sh` or `./install.sh`. To build another branch or tag, put `WF_REF=<ref>` before `sh`, for example `curl -fsSL https://raw.githubusercontent.com/OwaisQuadri/workfree/main/install.sh | WF_REF=<ref> sh`. From a clone, `./install.sh` builds that checkout and ignores `WF_REF`.
 
 Let `wf open`, `wf new --open` and `wf close` change the directory of your shell:
 
