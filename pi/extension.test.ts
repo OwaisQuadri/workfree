@@ -1,7 +1,7 @@
 import type { ExecResult, ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildCommand, registerWorkfree, toolName } from "./extension.ts";
@@ -19,7 +19,8 @@ let originalPath: string | undefined;
 beforeAll(() => {
   mkdirSync(releaseDirectory, { recursive: true });
   mkdirSync(unbuiltPackage, { recursive: true });
-  writeFileSync(bin, "");
+  writeFileSync(bin, "#!/bin/sh\necho package wf\n");
+  chmodSync(bin, 0o755);
 });
 
 afterAll(() => {
@@ -94,8 +95,18 @@ test("new returns the absolute path and how to work in it", async () => {
   f.responses.set("new", ok("/w/r.worktrees/x\n"));
   const result = await f.run({ action: "new" });
   expect(text(result)).toContain("/w/r.worktrees/x");
-  expect(text(result)).toContain("use absolute paths with read/edit/write and prefix bash commands with cd '/w/r.worktrees/x' &&");
+  expect(text(result)).toContain("use absolute paths with read/edit/write");
+  expect(text(result).split("\n").at(-1)).toBe("cd '/w/r.worktrees/x' &&");
   expect(result.details).toEqual({ action: "new", path: "/w/r.worktrees/x" });
+});
+
+test("the cd line that new returns enters a path with a quote and a space in zsh", async () => {
+  const path = join(scratch, "it's a tree");
+  mkdirSync(path, { recursive: true });
+  const f = fixture();
+  f.responses.set("new", ok(`${path}\n`));
+  const enter = text(await f.run({ action: "new" })).split("\n").at(-1);
+  expect(execFileSync("/bin/zsh", ["-c", `${enter} pwd`], { encoding: "utf8" })).toBe(`${path}\n`);
 });
 
 test("open and close without a name fail before wf runs", async () => {
@@ -153,16 +164,74 @@ test("a failing wf throws its stderr, and warnings on success reach the result",
   expect(text(await f.run({ action: "new" }))).toContain("wf: warning: this disk cannot make copy-on-write clones");
 });
 
-test("bash calls of wf new, open and close are blocked; wf list, wf status and other tools pass", () => {
-  const hook = fixture().handlers.get("tool_call");
-  const decide = (toolName: string, command: string) => hook?.({ type: "tool_call", toolName, toolCallId: "c", input: { command } }, {});
-  for (const command of ["wf close -f x", "cd /a && wf new", "wf open x", "echo wf new"]) {
-    expect(decide("bash", command)).toMatchObject({ block: true });
+function bashHook(f = fixture()) {
+  const hook = f.handlers.get("tool_call");
+  return (toolName: string, command: string) => {
+    const input = { command };
+    const result = hook?.({ type: "tool_call", toolName, toolCallId: "c", input }, {});
+    return { result, command: input.command };
+  };
+}
+
+test("bash calls of wf new, open and close are blocked in any simple command and through wrappers", () => {
+  const decide = bashHook();
+  for (const command of [
+    "wf close -f x",
+    "wf open x",
+    "cd /a && wf new",
+    "wf -d close x",
+    "wf --debug new",
+    "/path/to/wf close x",
+    "./target/release/wf new x",
+    "echo `wf new`",
+    "echo $(wf open x)",
+    '"wf" close x',
+    "\\wf close x",
+    "env wf close",
+    "env -i A=1 wf close",
+    "command wf new",
+    "sudo wf close x",
+    "x=1 wf close",
+    "ls; wf new",
+    "true || wf open x",
+    "ls | wf close x",
+  ]) {
+    expect({ command, block: decide("bash", command).result }).toMatchObject({ command, block: { block: true } });
   }
-  for (const command of ["wf list", "wf status -a"]) {
-    expect(decide("bash", command)).toBeUndefined();
+});
+
+test("bash commands that only mention wf new, open or close, and wf list and wf status, pass", () => {
+  const decide = bashHook();
+  for (const command of [
+    'git commit -m "fix: wf close keeps the branch"',
+    'rg -n "wf open" README.md',
+    'gh pr create --title "pi: block wf new in bash"',
+    "echo 'wf close x'",
+    "echo wf new",
+    "wf new-thing",
+    "wf list",
+    "wf status -a",
+    "wf -d list",
+  ]) {
+    expect({ command, block: decide("bash", command).result }).toEqual({ command, block: undefined });
   }
-  expect(decide("read", "wf close x")).toBeUndefined();
+  expect(decide("read", "wf close x").result).toBeUndefined();
+});
+
+test("bash commands that run wf get the package's release folder first on PATH after zsh reads .zshenv", () => {
+  const decide = bashHook();
+  const home = join(scratch, "zsh home");
+  const stale = join(home, "stale bin");
+  mkdirSync(stale, { recursive: true });
+  writeFileSync(join(stale, "wf"), "#!/bin/sh\necho stale wf\n");
+  chmodSync(join(stale, "wf"), 0o755);
+  writeFileSync(join(home, ".zshenv"), `export PATH="${stale}:$PATH"\n`);
+  const { result, command } = decide("bash", "wf list");
+  expect(result).toBeUndefined();
+  const env = { ...process.env, HOME: home, ZDOTDIR: home };
+  expect(execFileSync("/bin/zsh", ["-c", command], { encoding: "utf8", env })).toBe("package wf\n");
+  expect(decide("bash", "git status").command).toBe("git status");
+  expect(decide("bash", "echo wf").command).toBe("echo wf");
 });
 
 test("the tool runs the package's target/release/wf, puts its folder first on PATH, and fails without it", async () => {

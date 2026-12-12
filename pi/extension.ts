@@ -1,7 +1,7 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { existsSync, realpathSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 
@@ -15,7 +15,69 @@ const parameters = Type.Object({
   force: Type.Optional(Type.Boolean({ description: "close only: discard uncommitted work. The user must approve." })),
 });
 
-const bashWorktreeCommand = /(^|[;&|(]\s*|\s)wf\s+(new|open|close)\b/;
+const binaryName = "wf";
+const worktreeActions = new Set(["new", "open", "close"]);
+const commandWrappers = new Set(["env", "command", "sudo", "exec", "nohup", "time"]);
+
+function isAssignment(word: string): boolean {
+  return /^[A-Za-z_]\w*=/.test(word);
+}
+
+function simpleCommands(script: string): string[][] {
+  const commands: string[][] = [[]];
+  let word: string | undefined;
+  const endWord = () => {
+    if (word !== undefined) commands[commands.length - 1].push(word);
+    word = undefined;
+  };
+  const endCommand = () => {
+    endWord();
+    commands.push([]);
+  };
+  for (let index = 0; index < script.length; index++) {
+    const char = script[index];
+    if (char === "'") {
+      const close = script.indexOf("'", index + 1);
+      const end = close === -1 ? script.length : close;
+      word = (word ?? "") + script.slice(index + 1, end);
+      index = end;
+    } else if (char === '"') {
+      word ??= "";
+      for (index++; index < script.length && script[index] !== '"'; index++) {
+        if (script[index] === "\\") index++;
+        word += script[index] ?? "";
+      }
+    } else if (char === "\\") {
+      index++;
+      if (index < script.length && script[index] !== "\n") word = (word ?? "") + script[index];
+    } else if (char === "$" && script[index + 1] === "(") {
+      endCommand();
+      index++;
+    } else if (";&|()`\n".includes(char)) {
+      endCommand();
+    } else if (/\s/.test(char)) {
+      endWord();
+    } else {
+      word = (word ?? "") + char;
+    }
+  }
+  endWord();
+  return commands.map((words) => {
+    let index = 0;
+    while (index < words.length && isAssignment(words[index])) index++;
+    while (index < words.length && commandWrappers.has(words[index])) {
+      index++;
+      while (index < words.length && (words[index].startsWith("-") || isAssignment(words[index]))) index++;
+    }
+    return words.slice(index);
+  });
+}
+
+function isWorktreeCall([program, ...args]: string[]): boolean {
+  if (program === undefined || basename(program) !== binaryName) return false;
+  const action = args.find((arg) => !arg.startsWith("-"));
+  return action !== undefined && worktreeActions.has(action);
+}
 
 function canonical(path: string): string {
   return existsSync(path) ? realpathSync(path) : path;
@@ -36,7 +98,7 @@ export function buildCommand(packageRoot: string): string {
 
 export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoot: string }) {
   const releaseDirectory = join(packageRoot, "target", "release");
-  const bin = join(releaseDirectory, "wf");
+  const bin = join(releaseDirectory, binaryName);
   const isBuilt = () => {
     if (!existsSync(bin)) return false;
     if (!(process.env.PATH ?? "").split(delimiter).includes(releaseDirectory)) {
@@ -47,8 +109,14 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
   isBuilt();
 
   pi.on("tool_call", (event) => {
-    if (!isToolCallEventType("bash", event) || !bashWorktreeCommand.test(event.input.command)) return;
-    return { block: true, reason: `Use the ${toolName} tool for wf new, wf open and wf close. Run wf list and wf status in bash.` };
+    if (!isToolCallEventType("bash", event)) return;
+    const commands = simpleCommands(event.input.command);
+    if (commands.some(isWorktreeCall)) {
+      return { block: true, reason: `Use the ${toolName} tool for wf new, wf open and wf close. Run wf list and wf status in bash.` };
+    }
+    if (commands.some(([program]) => program === binaryName) && isBuilt()) {
+      event.input.command = `PATH=${shellQuote(releaseDirectory)}:"$PATH"\n${event.input.command}`;
+    }
   });
 
   pi.registerTool({
@@ -90,7 +158,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
 
       const result = await run(action === "new" ? ["new", "--open", ...named] : ["open", ...named]);
       const path = result.stdout.split("\n")[0].trim();
-      const guidance = `Work in ${path}: use absolute paths with read/edit/write and prefix bash commands with cd '${path}' &&.`;
+      const guidance = `Work in ${path}: use absolute paths with read/edit/write. Prefix each bash command with this line, quoted for the shell:\ncd ${shellQuote(path)} &&`;
       return {
         content: [{ type: "text", text: [path, result.stderr.trim(), guidance].filter(Boolean).join("\n") }],
         details: { action, path },

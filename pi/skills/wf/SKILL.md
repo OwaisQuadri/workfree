@@ -20,7 +20,7 @@ Otherwise, work in the current checkout.
 ## Work inside it
 Pi does not change directory. Use the absolute path that the wf tool returns:
 - read, edit and write: give paths under it.
-- bash: run `cd <path> && <command>`.
+- bash: prefix each command with the exact `cd … &&` line that the tool returns. The tool quotes the path for the shell.
 To run a whole session in that checkout, the user starts Pi in it.
 
 ## Close
