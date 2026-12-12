@@ -174,6 +174,25 @@ fn offload_pushes_to_same_branch_name_and_to_branch_remote() -> TestResult {
 }
 
 #[test]
+fn offload_pushes_to_push_remote_given_as_path_and_deletes_branch() -> TestResult {
+    let s = Scratch::new("push-url", true)?;
+    let origin = s.origin.display().to_string();
+    for (branch, key) in [("url1", "branch.url1.pushRemote"), ("url2", "remote.pushDefault")] {
+        let wt = s.worktree(branch)?;
+        let tip = s.commit_file(&wt, branch, branch)?;
+        s.git(&s.repo, &["config", key, &origin])?;
+        let (_, stderr) = s.wf(&["close", "-o", branch])?;
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{stderr}");
+        assert_eq!(lines[0], format!("wf: pushing {branch} to {origin}…"));
+        assert!(lines[1].starts_with(&format!("wf: closed {branch} · pushed to {origin} · ")), "{stderr}");
+        assert_eq!(s.sha(&s.origin, branch), Some(tip));
+        assert_eq!(s.sha(&s.repo, &format!("refs/heads/{branch}")), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn offload_skips_default_branch_and_detached_head_and_keeps_branch_checked_out_elsewhere() -> TestResult {
     let s = Scratch::new("skips", true)?;
     let main_before = s.sha(&s.origin, "main");

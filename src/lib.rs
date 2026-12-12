@@ -597,8 +597,9 @@ impl Worktree {
         let kept = |pushed_to: Option<String>, reason: KeptReason| Ok(Some(Offload::Kept { pushed_to, reason }));
         let Some(remote) = self.push_remote(&no_hooks, &branch_ref)? else { return kept(None, KeptReason::NoRemote) };
         if self.is_default_branch(&no_hooks, &remote, branch) { return kept(None, KeptReason::DefaultBranch(remote)) }
-        let tracking_ref = format!("refs/remotes/{remote}/{branch}");
-        let is_tracked = git(&self.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", &tip, &tracking_ref])).is_ok();
+        let is_named_remote = git(&self.path, &without_hooks(&no_hooks, &["config", "--get", &format!("remote.{remote}.url")])).is_ok();
+        let tracking_ref = is_named_remote.then(|| format!("refs/remotes/{remote}/{branch}"));
+        let is_tracked = tracking_ref.as_ref().is_some_and(|tracking_ref| git(&self.path, &without_hooks(&no_hooks, &["--no-lazy-fetch", "merge-base", "--is-ancestor", &tip, tracking_ref])).is_ok());
         let is_on_remote = is_tracked && {
             progress(&format!("checking {remote}…"));
             match self.is_on_remote(&no_hooks, &remote, &branch_ref, &tip, deadline) {
@@ -614,7 +615,7 @@ impl Worktree {
         if let Some(wt) = Worktree::list(Some(&self.path)).unwrap_or_default().into_iter().find(|wt| wt.branch.as_deref() == Some(branch)) {
             return kept(pushed_to, KeptReason::CheckedOut(wt.path))
         }
-        if let Err(error) = self.delete_offloaded(&no_hooks, &branch_ref, &tip, &tracking_ref).map_err(Box::new) {
+        if let Err(error) = self.delete_offloaded(&no_hooks, &branch_ref, &tip, tracking_ref.as_deref()).map_err(Box::new) {
             let reason = if is_on_remote { KeptReason::DeleteFailed { remote, error } } else { KeptReason::DeleteAfterPushFailed { remote, error } };
             return kept(pushed_to, reason)
         }
@@ -664,12 +665,15 @@ impl Worktree {
         Err(KeptReason::PushFailed { remote: remote.to_owned(), reason })
     }
 
-    fn delete_offloaded(&self, no_hooks: &[OsString], branch_ref: &str, tip: &str, tracking_ref: &str) -> Result<(), WorktreeErr> {
+    fn delete_offloaded(&self, no_hooks: &[OsString], branch_ref: &str, tip: &str, tracking_ref: Option<&str>) -> Result<(), WorktreeErr> {
         let current = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", branch_ref]))?;
         if current.trim_ascii_end() != tip.as_bytes() { return Err(WorktreeErr::BranchMoved(branch_ref.to_owned())) }
+        let present_tracking_ref = tracking_ref.filter(|tracking_ref| git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", tracking_ref])).is_ok());
+        if let Some(tracking_ref) = present_tracking_ref {
+            git(&self.path, &without_hooks(no_hooks, &["update-ref", "-d", tracking_ref]))?;
+        }
         let branch = branch_ref.trim_start_matches("refs/heads/");
         git(&self.path, &without_hooks(no_hooks, &["--no-lazy-fetch", "branch", "-D", branch]))?;
-        git(&self.path, &without_hooks(no_hooks, &["update-ref", "-d", tracking_ref]))?;
         Ok(())
     }
 
