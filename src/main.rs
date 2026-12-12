@@ -201,7 +201,7 @@ fn main() -> ExitCode {
                         branch.push(if wt.is_main() { '*' } else { ' ' });
                         branch.push(if is_current { 'C' } else { ' ' });
                         branch.push(' ');
-                        branch.push_str(wt.branch.as_deref().unwrap_or("(detached)"));
+                        branch.push_str(if wt.xcslot_number().is_some() { "xcslot" } else { wt.branch.as_deref().unwrap_or("(detached)") });
                         let path = format_path(&wt.path);
                         let row = match storage {
                             Ok(storage) => {
