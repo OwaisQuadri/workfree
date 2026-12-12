@@ -71,6 +71,25 @@ This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf
 pi install git:github.com/OwaisQuadri/workfree
 ```
 
+## Other coding agents
+
+If you use another coding agent, such as Claude Code, Codex or Cursor, paste this into its chat once:
+
+```text
+Set up workfree for yourself: install `wf` from https://github.com/OwaisQuadri/workfree if it is missing,
+then add the "Rules for agents" from its README to your user-level instructions file. Tell me what you changed.
+```
+
+### Rules for agents
+
+- For a task that needs its own checkout, run `command wf new <branch> --open`. It prints the absolute path of the new worktree. `command` skips the wf shell hook, which changes the folder and prints nothing.
+- Do not rely on a `cd` from an earlier command. Start each command with `cd '<path>' &&`, and give file tools paths under `<path>`.
+- To get the path of an existing worktree, run `command wf open <name>`.
+- Run `wf list` to see the worktrees and `wf status` to see the disk they save.
+- When the task is done, run `wf close <name>` from the main checkout. It commits uncommitted work as a checkpoint commit, then deletes the folder.
+- Use `--offload` (pushes the branch, then deletes it locally) or `--force` (deletes uncommitted work) only when the user asks.
+- Never delete a worktree folder by hand.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
