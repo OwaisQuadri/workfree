@@ -1,0 +1,85 @@
+use std::{ffi::OsString, fs, io::{self, Write}, path::{Path, PathBuf}};
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Shell {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ShellHookErr {
+    #[error("SHELL is not set. Name the shell: wf init zsh, wf init bash or wf init fish")]
+    ShellUnset,
+    #[error("unsupported shell {0}. Name the shell: wf init zsh, wf init bash or wf init fish")]
+    UnsupportedShell(String),
+    #[error("could not find your home folder")]
+    NoHome,
+    #[error("could not update {}: {source}. Add this line to it by hand: {line}", file.display())]
+    Update { file: PathBuf, line: &'static str, source: io::Error },
+}
+
+fn non_empty_var(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+impl Shell {
+    pub fn from_env() -> Result<Shell, ShellHookErr> {
+        let path = non_empty_var("SHELL").ok_or(ShellHookErr::ShellUnset)?;
+        match Path::new(&path).file_name().and_then(|name| name.to_str()) {
+            Some("zsh") => Ok(Shell::Zsh),
+            Some("bash") => Ok(Shell::Bash),
+            Some("fish") => Ok(Shell::Fish),
+            _ => Err(ShellHookErr::UnsupportedShell(path.to_string_lossy().into_owned())),
+        }
+    }
+
+    pub fn hook(self) -> &'static str {
+        match self {
+            Shell::Zsh => include_str!("init.zsh"),
+            Shell::Bash => include_str!("init.bash"),
+            Shell::Fish => include_str!("init.fish"),
+        }
+    }
+
+    fn startup_line(self) -> &'static str {
+        match self {
+            Shell::Zsh => r#"eval "$(wf init zsh)""#,
+            Shell::Bash => r#"eval "$(wf init bash)""#,
+            Shell::Fish => "wf init fish | source",
+        }
+    }
+
+    pub fn startup_file(self) -> Result<PathBuf, ShellHookErr> {
+        let home = std::env::home_dir().ok_or(ShellHookErr::NoHome)?;
+        Ok(match self {
+            Shell::Zsh => non_empty_var("ZDOTDIR").map_or(home, PathBuf::from).join(".zshrc"),
+            Shell::Bash => home.join(".bash_profile"),
+            Shell::Fish => non_empty_var("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from).join("fish/config.fish"),
+        })
+    }
+
+    pub fn install(self, file: &Path) -> Result<bool, ShellHookErr> {
+        let line = self.startup_line();
+        let update_err = |source| ShellHookErr::Update { file: file.to_path_buf(), line, source };
+        let contents = match fs::read(file) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(update_err(e)),
+        };
+        if String::from_utf8_lossy(&contents).lines().any(|existing| existing.contains("wf init")) {
+            return Ok(false)
+        }
+        let separator = if contents.last().is_some_and(|&last| last != b'\n') { "\n" } else { "" };
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder).map_err(update_err)?;
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .and_then(|mut opened| opened.write_all(format!("{separator}{line}\n").as_bytes()))
+            .map_err(update_err)?;
+        Ok(true)
+    }
+}

@@ -48,8 +48,16 @@ pub enum Command {
         /// The ID of the target worktree
         id: String
     },
-    #[command(about = "Print the shell integration that lets `wf open`, `wf new --open`, and `wf close` change directory")]
-    Init,
+    #[command(
+        about = "Print or install the shell hook that lets `wf open`, `wf new --open`, and `wf close` change directory",
+        long_about = "Print the shell hook that lets `wf open`, `wf new --open`, and `wf close` change the directory of your shell.\n\nWith --install, add the hook to the startup file of the shell. To add it by hand, put this line at the end of that file:\n  zsh, ~/.zshrc: eval \"$(wf init zsh)\"\n  bash, ~/.bash_profile: eval \"$(wf init bash)\"\n  fish, ~/.config/fish/config.fish: wf init fish | source"
+    )]
+    Init {
+        #[arg(help = "shell to print or install the hook for (default: the shell in $SHELL)")]
+        shell: Option<crate::shell_hook::Shell>,
+        #[arg(long = "install", help = "add the hook to the startup file of the shell")]
+        is_installing: bool
+    },
     #[command(hide = true)]
     AutoClose {
         repo: std::path::PathBuf
