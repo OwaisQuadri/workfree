@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::Sender}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::{RecvTimeoutError, Sender}}, time::{Duration, Instant}};
 
 mod wf_ignore;
 
@@ -1572,7 +1572,7 @@ pub fn is_force_warning_on(main: &Path) -> bool {
     git(main, &["config", "--type=bool", "--get", "wf.forceWarning"]).map_or(true, |out| out.trim_ascii_end() != b"false")
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Copy)]
 pub struct WorktreeStorageCacheEntry {
     pub cached_at: SystemTime,
     pub since_event_id: u64,
@@ -1580,20 +1580,73 @@ pub struct WorktreeStorageCacheEntry {
     pub db_uuid: uuid_t
 }
 
-pub fn load_cache() -> HashMap<PathBuf, WorktreeStorageCacheEntry> {
-    use std::fs::File;
+const CACHE_FILE: &str = "WorktreeStorageCacheEntries.json";
+const CACHE_LOCK_FILE: &str = "WorktreeStorageCacheEntries.lock";
+const REFRESH_LOCK_FILE: &str = "refresh.lock";
 
-    let Some(home) = std::env::home_dir() else { return HashMap::new(); };
-    let path = home.join("Library/Caches/workfree/WorktreeStorageCacheEntries.json");
-    File::open(&path).ok().and_then(|f| {
-        serde_json::from_reader(f).ok()
-    }).unwrap_or_default()
+fn cache_folder() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join("Library/Caches/workfree"))
 }
 
-pub fn is_valid(path: &Path, cache: &WorktreeStorageCacheEntry) -> bool {
-    let Some(elapsed) = cache.cached_at.elapsed().ok() else { return false; };
-    let Some(uuid) = volume_uuid(path) else {return false;};
-    elapsed < Duration::from_hours(24) && uuid == cache.db_uuid && !has_events_since(path, cache.since_event_id)
+fn read_cache(file: &Path) -> HashMap<PathBuf, WorktreeStorageCacheEntry> {
+    std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+pub fn load_cache() -> HashMap<PathBuf, WorktreeStorageCacheEntry> {
+    cache_folder().map(|folder| read_cache(&folder.join(CACHE_FILE))).unwrap_or_default()
+}
+
+fn lock_file(path: &Path) -> Option<std::fs::File> {
+    create_dir_all(path.parent()?).ok()?;
+    std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path).ok()
+}
+
+pub fn update_cache(change: impl FnOnce(&mut HashMap<PathBuf, WorktreeStorageCacheEntry>)) {
+    let Some(folder) = cache_folder() else { return };
+    let Some(lock) = lock_file(&folder.join(CACHE_LOCK_FILE)) else { return };
+    if lock.lock().is_err() { return }
+    let file = folder.join(CACHE_FILE);
+    let mut cache = read_cache(&file);
+    change(&mut cache);
+    let Ok(bytes) = serde_json::to_vec(&cache) else { return };
+    let temp = folder.join(format!("{CACHE_FILE}.{}.tmp", std::process::id()));
+    if std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &file)).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+struct CacheUpdate {
+    path: PathBuf,
+    read_cached_at: Option<SystemTime>,
+    entry: WorktreeStorageCacheEntry,
+}
+
+impl CacheUpdate {
+    fn apply(self, cache: &mut HashMap<PathBuf, WorktreeStorageCacheEntry>) {
+        let current = cache.get(&self.path);
+        if current.map(|entry| entry.cached_at) != self.read_cached_at { return }
+        if current.is_some_and(|entry| entry.cached_at == self.entry.cached_at && entry.since_event_id >= self.entry.since_event_id) { return }
+        cache.insert(self.path, self.entry);
+    }
+}
+
+pub enum FolderHistory {
+    Changed,
+    Unchanged { checked_through: u64 },
+    Unfinished,
+}
+
+impl WorktreeStorageCacheEntry {
+    pub fn revalidate(&mut self, path: &Path, history_wait: Duration) -> FolderHistory {
+        let Some(elapsed) = self.cached_at.elapsed().ok() else { return FolderHistory::Changed };
+        let Some(uuid) = volume_uuid(path) else { return FolderHistory::Changed };
+        if elapsed >= Duration::from_hours(24) || uuid != self.db_uuid { return FolderHistory::Changed }
+        let history = folder_history(path, self.since_event_id, history_wait);
+        if let FolderHistory::Unchanged { checked_through } = history {
+            self.since_event_id = checked_through;
+        }
+        history
+    }
 }
 
 unsafe extern "C-unwind" fn on_events(
@@ -1615,10 +1668,11 @@ unsafe extern "C-unwind" fn on_events(
     }
 }
 
-fn has_events_since(path: &Path, since: u64) -> bool {
+fn folder_history(path: &Path, since: u64, history_wait: Duration) -> FolderHistory {
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     let info = &tx as *const Sender<bool> as *mut libc::c_void;
-    let Some(path_str) = path.to_str() else {return true};
+    let Some(path_str) = path.to_str() else { return FolderHistory::Changed };
+    let checked_through = unsafe { FSEventsGetCurrentEventId() };
     let path_cfstring = CFString::from_str(path_str);
     let paths_to_watch = CFArray::from_objects(&[&*path_cfstring]);
     let mut context = FSEventStreamContext {
@@ -1631,20 +1685,28 @@ fn has_events_since(path: &Path, since: u64) -> bool {
     let stream = unsafe {
         FSEventStreamCreate(None, Some(on_events), &mut context, paths_to_watch.as_opaque(), since, 0.0, kFSEventStreamCreateFlagNone)
     };
-    if stream.is_null() { return true; }
+    if stream.is_null() { return FolderHistory::Changed; }
     let queue = DispatchQueue::new("workfree.fsevents", None);
     let is_started = unsafe {
         FSEventStreamSetDispatchQueue(stream, Some(&queue));
         FSEventStreamStart(stream)
     };
-    let has_events = if is_started { rx.recv().unwrap_or(true) } else { true };
+    let history = if is_started {
+        match rx.recv_timeout(history_wait) {
+            Ok(false) => FolderHistory::Unchanged { checked_through },
+            Ok(true) | Err(RecvTimeoutError::Disconnected) => FolderHistory::Changed,
+            Err(RecvTimeoutError::Timeout) => FolderHistory::Unfinished,
+        }
+    } else {
+        FolderHistory::Changed
+    };
     unsafe {
         FSEventStreamStop(stream);
         FSEventStreamInvalidate(stream);
     }
     queue.exec_sync(|| {});
     unsafe { FSEventStreamRelease(stream); }
-    has_events
+    history
 }
 
 pub fn volume_uuid(path: &Path) -> Option<uuid_t> {
@@ -1659,54 +1721,96 @@ pub fn volume_uuid(path: &Path) -> Option<uuid_t> {
     ])
 }
 
-pub fn save(cache: &HashMap<PathBuf, WorktreeStorageCacheEntry>) {
-    use std::fs::File;
-
-    let Some(home) = std::env::home_dir() else { return };
-    let folder_path = home.join("Library/Caches/workfree/");
-    let path = folder_path.join("WorktreeStorageCacheEntries.json");
-    _= create_dir_all(folder_path);
-    _= File::create(&path).ok().and_then(|f| {
-        serde_json::ser::to_writer(f, cache).ok()
-    })
+fn measure_for_cache(w: &Worktree, read_cached_at: Option<SystemTime>) -> (Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>) {
+    let event_id = unsafe {
+        FSEventsGetCurrentEventId()
+    };
+    let storage_result = w.storage_used();
+    let update = match (&storage_result, volume_uuid(&w.path)) {
+        (Ok(storage), Some(uuid)) => Some(CacheUpdate {
+            path: w.path.clone(),
+            read_cached_at,
+            entry: WorktreeStorageCacheEntry {
+                since_event_id: event_id,
+                cached_at: SystemTime::now(),
+                storage: *storage,
+                db_uuid: uuid
+            },
+        }),
+        _ => None
+    };
+    (storage_result, update)
 }
 
-pub fn measure_all(wts: &[Worktree]) -> Vec<Result<WorktreeStorage, WorktreeErr>> {
-    let mut cache = load_cache();
-    let measured: Vec<(Result<WorktreeStorage, WorktreeErr>, Option<WorktreeStorageCacheEntry>)> = std::thread::scope(|s| {
+pub fn measure_all(wts: &[Worktree], history_wait: Duration) -> Vec<Result<WorktreeStorage, WorktreeErr>> {
+    let cache = load_cache();
+    let checked: Vec<(Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>, bool)> = std::thread::scope(|s| {
         let cache = &cache;
         let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || {
             let p = &w.path;
-            if let Some(cached) = cache.get(p) && is_valid(p, cached) {
-                (Ok(cached.storage), None)
-            } else {
-                let event_id = unsafe {
-                    FSEventsGetCurrentEventId()
-                };
-                let storage_result = w.storage_used();
-                let entry =  match (&storage_result, volume_uuid(p)) {
-                    (Ok(storage), Some(uuid)) => Some(WorktreeStorageCacheEntry{
-                        since_event_id: event_id,
-                        cached_at: SystemTime::now(),
-                        storage: *storage,
-                        db_uuid: uuid
-                    }),
-                    _ => None
-                };
-                (storage_result, entry)
+            let Some(mut cached) = cache.get(p).copied() else {
+                let (storage_result, update) = measure_for_cache(w, None);
+                return (storage_result, update, false)
+            };
+            match cached.revalidate(p, history_wait) {
+                FolderHistory::Unchanged { .. } => (Ok(cached.storage), Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: cached }), false),
+                FolderHistory::Unfinished => (Ok(cached.storage), None, true),
+                FolderHistory::Changed => {
+                    let (storage_result, update) = measure_for_cache(w, Some(cached.cached_at));
+                    (storage_result, update, false)
+                }
             }
         })).collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
-    let mut storages = Vec::with_capacity(measured.len());
-    for (wt, (storage, entry)) in wts.iter().zip(measured) {
-        if let Some(entry) = entry {
-            cache.insert(wt.path.clone(), entry);
+    let mut storages = Vec::with_capacity(checked.len());
+    let mut updates = Vec::new();
+    let mut unfinished = Vec::new();
+    for (wt, (storage, update, is_unfinished)) in wts.iter().zip(checked) {
+        updates.extend(update);
+        if is_unfinished {
+            unfinished.push(wt.path.clone());
         }
         storages.push(storage);
     }
-    save(&cache);
+    if !updates.is_empty() {
+        update_cache(|cache| updates.into_iter().for_each(|update| update.apply(cache)));
+    }
+    if !unfinished.is_empty() {
+        start_cache_refresh(&unfinished);
+    }
     storages
+}
+
+fn start_cache_refresh(paths: &[PathBuf]) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut helper = Command::new(exe);
+    helper.arg("refresh-cache").args(paths).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: the closure runs in the forked child before exec and only calls setsid, which is async-signal-safe.
+    unsafe {
+        helper.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let _ = helper.spawn();
+}
+
+pub fn refresh_cache(paths: &[PathBuf]) {
+    let Some(lock) = cache_folder().and_then(|folder| lock_file(&folder.join(REFRESH_LOCK_FILE))) else { return };
+    if lock.try_lock().is_err() { return }
+    let cache = load_cache();
+    let updates: Vec<CacheUpdate> = std::thread::scope(|s| {
+        let cache = &cache;
+        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || {
+            let mut cached = cache.get(p).copied()?;
+            match cached.revalidate(p, Duration::MAX) {
+                FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: cached }),
+                FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
+            }
+        })).collect();
+        handles.into_iter().filter_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    if !updates.is_empty() {
+        update_cache(|cache| updates.into_iter().for_each(|update| update.apply(cache)));
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2248,6 +2352,68 @@ mod tests {
         std::fs::remove_dir_all(&root)?;
         assert_eq!(by_repo.get(Path::new("/nonexistent/a")).map(|reclaimed| (reclaimed.count, reclaimed.freed)), Some((2, 120)));
         Ok(())
+    }
+
+    fn storage_cache_folders(name: &str) -> Result<(PathBuf, WorktreeStorageCacheEntry), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("wf-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        create_dir_all(root.join("watched"))?;
+        create_dir_all(root.join("other"))?;
+        let root = root.canonicalize()?;
+        std::thread::sleep(Duration::from_millis(200));
+        let db_uuid = volume_uuid(&root).ok_or("no volume UUID")?;
+        let entry = WorktreeStorageCacheEntry { cached_at: SystemTime::now(), since_event_id: unsafe { FSEventsGetCurrentEventId() }, storage: WorktreeStorage::new(1, 1), db_uuid };
+        Ok((root, entry))
+    }
+
+    fn write_and_wait_for_event_id_after(file: &Path, event_id: u64) -> std::io::Result<()> {
+        std::fs::write(file, "x")?;
+        for _ in 0..500 {
+            if unsafe { FSEventsGetCurrentEventId() } > event_id { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn revalidate_moves_event_id_forward_and_keeps_cached_at_when_folder_is_unchanged() -> TestResult {
+        let (root, mut entry) = storage_cache_folders("cache-unchanged")?;
+        let before = entry;
+        write_and_wait_for_event_id_after(&root.join("other/file"), before.since_event_id)?;
+        assert!(matches!(entry.revalidate(&root.join("watched"), Duration::from_secs(10)), FolderHistory::Unchanged { .. }));
+        assert!(entry.since_event_id > before.since_event_id);
+        assert_eq!(entry.cached_at, before.cached_at);
+        Ok(std::fs::remove_dir_all(&root)?)
+    }
+
+    #[test]
+    fn revalidate_rejects_entry_after_change_in_folder() -> TestResult {
+        let (root, mut entry) = storage_cache_folders("cache-changed")?;
+        write_and_wait_for_event_id_after(&root.join("watched/file"), entry.since_event_id)?;
+        assert!(matches!(entry.revalidate(&root.join("watched"), Duration::from_secs(10)), FolderHistory::Changed));
+        Ok(std::fs::remove_dir_all(&root)?)
+    }
+
+    #[test]
+    fn revalidate_keeps_entry_and_event_id_when_history_wait_ends() -> TestResult {
+        let (root, mut entry) = storage_cache_folders("cache-wait")?;
+        entry.since_event_id = 0;
+        let started = Instant::now();
+        assert!(matches!(entry.revalidate(&root.join("watched"), Duration::ZERO), FolderHistory::Unfinished));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(entry.since_event_id, 0);
+        Ok(std::fs::remove_dir_all(&root)?)
+    }
+
+    #[test]
+    fn cache_update_does_not_restore_entry_removed_after_it_was_read() -> TestResult {
+        let (root, mut entry) = storage_cache_folders("cache-removed")?;
+        let read_cached_at = Some(entry.cached_at);
+        entry.since_event_id += 1;
+        let mut cache = HashMap::new();
+        CacheUpdate { path: root.join("watched"), read_cached_at, entry }.apply(&mut cache);
+        assert!(cache.is_empty());
+        Ok(std::fs::remove_dir_all(&root)?)
     }
 
     #[test]

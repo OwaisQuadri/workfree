@@ -9,7 +9,9 @@ pub struct Cli {
     pub command: Command,
     /// print debug information like runtime and peak memory usage
     #[arg(short, long, global = true)]
-    pub debug: bool
+    pub debug: bool,
+    #[arg(long = "history-wait-ms", global = true, hide = true, default_value_t = 300)]
+    pub history_wait_ms: u64
 }
 
 #[derive(Subcommand)]
@@ -62,5 +64,10 @@ pub enum Command {
     AutoClose {
         #[arg(required = true)]
         repos: Vec<std::path::PathBuf>
+    },
+    #[command(hide = true)]
+    RefreshCache {
+        #[arg(required = true)]
+        paths: Vec<std::path::PathBuf>
     },
 }

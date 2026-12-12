@@ -5,9 +5,9 @@ mod shell_hook;
 use commands::*;
 use shell_hook::{Shell, ShellHookErr};
 use std::process::ExitCode;
-use std::{collections::HashSet, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
+use std::{collections::HashSet, error::Error, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ Closed, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, is_force_warning_on, known_repositories, load_cache, measure_all, remember_repository, save };
+use workfree_rust::{ Closed, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
 
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -82,10 +82,7 @@ fn describe_close(name: &str, closed: &Closed) -> String {
 }
 
 fn record_close(repo: PathBuf, path: PathBuf, branch: Option<String>, closed: &Closed, is_forced: bool) -> Result<(), LedgerErr> {
-    let mut cache = load_cache();
-    if cache.remove(&path).is_some() {
-        save(&cache);
-    }
+    update_cache(|cache| { cache.remove(&path); });
     let (Some(storage), Some(ledger)) = (closed.storage, support_file("reclaimed.jsonl")) else { return Ok(()) };
     let closed_at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
     ReclaimRecord { closed_at, repo, path, branch, freed: storage.private, allocated: storage.allocated, is_forced, objects_freed: closed.objects_freed }.append(&ledger)
@@ -114,7 +111,7 @@ fn reclaimed_line(reclaimed: Option<Reclaimed>) -> String {
     }
 }
 
-fn status(is_all: bool) -> Result<(), WorktreeErr> {
+fn status(is_all: bool, history_wait: Duration) -> Result<(), WorktreeErr> {
     let cwd = std::env::current_dir().map_err(|_| WorktreeErr::InvalidPath)?;
     let current = Worktree::list(Some(&cwd)).and_then(|wts| {
         remember(&wts);
@@ -161,7 +158,7 @@ fn status(is_all: bool) -> Result<(), WorktreeErr> {
         }
     }
     let mut saved = vec![Saved::default(); paths.len()];
-    for (storage, &owner) in measure_all(&linked).into_iter().zip(&owners) {
+    for (storage, &owner) in measure_all(&linked, history_wait).into_iter().zip(&owners) {
         saved[owner].count += 1;
         match storage {
             Ok(storage) => {
@@ -199,12 +196,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // time measurement start
     let now = Instant::now();
-    let auto_close_repos = if matches!(cli.command, Command::AutoClose { .. }) { Vec::new() } else { auto_close::repos_due_for_check() };
+    let history_wait = Duration::from_millis(cli.history_wait_ms);
+    let auto_close_repos = if matches!(cli.command, Command::AutoClose { .. } | Command::RefreshCache { .. }) { Vec::new() } else { auto_close::repos_due_for_check() };
 
     match &cli.command {
 
         Command::Status { is_all } => {
-            if let Err(e) = status(*is_all) {
+            if let Err(e) = status(*is_all, history_wait) {
                 eprintln!("wf: {e}");
                 code = ExitCode::FAILURE;
             }
@@ -214,7 +212,7 @@ fn main() -> ExitCode {
             match Worktree::list(path.as_deref().map(Path::new)) {
                 Ok(wts) => {
                     remember(&wts);
-                    let wts_storage_used = measure_all(&wts);
+                    let wts_storage_used = measure_all(&wts, history_wait);
 
                     let mut row_items: Vec<[String; 5]> = Vec::new();
                     let mut errors: Vec<String> = Vec::new();
@@ -390,6 +388,8 @@ fn main() -> ExitCode {
         }
 
         Command::AutoClose { repos } => auto_close::run_helper(repos),
+
+        Command::RefreshCache { paths } => refresh_cache(paths),
     }
 
     if !auto_close_repos.is_empty() {
