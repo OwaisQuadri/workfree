@@ -376,14 +376,13 @@ impl Worktree {
 
     pub fn is_main(&self) -> bool { self.is_main }
 
-    pub fn xcslot_number(&self) -> Option<u32> {
+    pub fn xcslot_number(&self) -> Option<&str> {
         let slot = self.path.parent()?;
         let number = slot.file_name()?.to_str()?;
         let is_slot = self.path.file_name()? == "src"
             && number.bytes().all(|byte| byte.is_ascii_digit())
             && slot.parent()?.join("repo.json").is_file();
-        if !is_slot { return None }
-        number.parse().ok()
+        is_slot.then_some(number)
     }
 
     pub fn containing<'a>(wts: &'a [Worktree], dir: &Path) -> Option<&'a Worktree> {
@@ -524,7 +523,7 @@ impl Worktree {
 
     pub fn close(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
         if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
-        if let Some(number) = self.xcslot_number() { return Err(WorktreeErr::XcslotSlot { path: self.path.clone(), number }) }
+        if let Some(number) = self.xcslot_number() { return Err(WorktreeErr::XcslotSlot { path: self.path.clone(), number: number.to_owned() }) }
         if self.is_locked { return Err(WorktreeErr::Locked(self.path.clone())) }
         let main = worktrees.iter().find(|wt| wt.is_main).ok_or(WorktreeErr::NotGitRepo)?;
         if std::fs::symlink_metadata(self.path.join(git_path(&self.path, "index.lock")?)).is_ok() {
@@ -1317,7 +1316,7 @@ pub enum WorktreeErr {
     DetachedWithChanges(PathBuf),
 
     #[error("{} is xcslot build slot {number}; remove it with xcslot slots remove {number} --yes", path.display())]
-    XcslotSlot { path: PathBuf, number: u32 },
+    XcslotSlot { path: PathBuf, number: String },
 
     #[error("{} is locked; run git worktree unlock {} first", .0.display(), .0.display())]
     Locked(PathBuf),
