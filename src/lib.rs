@@ -4,7 +4,7 @@ mod wf_ignore;
 
 pub use wf_ignore::DefaultWfIgnoreErr;
 use wf_ignore::WfIgnore;
-use std::fs::FileType;
+use std::{fs::FileType, os::unix::fs::FileTypeExt};
 
 use dispatch2::DispatchQueue;
 use libc::{c_void, uuid_t};
@@ -398,6 +398,10 @@ impl Worktree {
         })
     }
 
+    pub fn copy_source<'a>(wts: &'a [Worktree], dir: &Path) -> Option<&'a Worktree> {
+        Worktree::containing(wts, dir).or_else(|| wts.iter().find(|wt| wt.is_main()))
+    }
+
     pub fn find<'a>(wts: &'a [Worktree], id: &str) -> Option<&'a Worktree> {
         let existing = || wts.iter().filter(|wt| wt.path.is_dir());
         existing().find(|wt| wt.branch.as_deref() == Some(id))
@@ -412,7 +416,7 @@ impl Worktree {
         {
             return Err(WorktreeErr::BranchCheckedOut(name.to_owned(), wt.path.clone()));
         }
-        let source = Worktree::containing(&wts, dir).unwrap_or(main);
+        let source = Worktree::copy_source(&wts, dir).ok_or(WorktreeErr::NotGitRepo)?;
         let (branch, target) = main.new_location(name)?;
         source.add(&branch, &target, &wts)
     }
@@ -1074,6 +1078,8 @@ fn replicate_entry(src: &Path, dst: &Path, file_type: FileType, wf_ignore: &WfIg
             }
             Err(e) => return Err(copy_failed(dst, e)),
         }
+    } else if file_type.is_fifo() {
+        let _ = make_fifo(src, dst);
     }
     Ok(())
 }
@@ -1223,6 +1229,14 @@ fn clone_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         if libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) == 0 { return Ok(()) }
     }
     Err(std::io::Error::last_os_error())
+}
+
+fn make_fifo(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let permissions = std::fs::symlink_metadata(src)?.permissions();
+    let path = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: path is a NUL-terminated C string that lives until mkfifo returns.
+    if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } != 0 { return Err(std::io::Error::last_os_error()) }
+    std::fs::set_permissions(dst, permissions)
 }
 
 fn is_clone_unsupported(e: &std::io::Error) -> bool {

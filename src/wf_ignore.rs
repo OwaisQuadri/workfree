@@ -108,7 +108,7 @@ impl Worktree {
         if is_present("Cargo.toml") {
             let grep = Command::new("git")
                 .current_dir(&self.path)
-                .args(["grep", "-h", "--no-line-number", "--no-column", "--no-color", "--no-recurse-submodules", "-F", "-e", "env!(\"CARGO_BIN_EXE_", "-e", "env!(\"CARGO_MANIFEST_DIR\")", "--", "*.rs"])
+                .args(["grep", "--text", "-h", "--no-line-number", "--no-column", "--no-color", "--no-recurse-submodules", "-F", "-e", "env!(\"CARGO_BIN_EXE_", "-e", "env!(\"CARGO_MANIFEST_DIR\")", "--", "*.rs"])
                 .output()?;
             match grep.status.code() {
                 Some(0 | 1) => {

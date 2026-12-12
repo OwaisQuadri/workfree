@@ -245,8 +245,8 @@ fn main() -> ExitCode {
             let created = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| {
-                    if let Some(main) = Worktree::list(Some(&cwd))?.iter().find(|wt| wt.is_main()) {
-                        match main.write_default_wf_ignore() {
+                    if let Some(source) = Worktree::copy_source(&Worktree::list(Some(&cwd))?, &cwd) {
+                        match source.write_default_wf_ignore() {
                             Ok(true) => eprintln!("wf: wrote .wf-ignore (edit or delete it)"),
                             Ok(false) => {}
                             Err(e) => eprintln!("wf: could not write .wf-ignore: {e}"),

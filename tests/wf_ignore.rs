@@ -1,4 +1,4 @@
-use std::{path::{Path, PathBuf}, process::{Command, Output}};
+use std::{os::unix::fs::FileTypeExt, path::{Path, PathBuf}, process::{Command, Output}};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -158,6 +158,54 @@ fn wf_new_skips_commented_env_use_when_git_grep_prints_line_and_column() -> Test
     std::fs::remove_dir_all(&root)?;
     assert!(!wrote(&out), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!is_written);
+    Ok(())
+}
+
+#[test]
+fn wf_new_skips_commented_env_use_in_file_marked_binary() -> TestResult {
+    let (root, repo) = repo("rust-binary-attribute", &[("Cargo.toml", ""), (".gitattributes", "*.rs binary\n"), ("src/main.rs", "fn main() {}\n// env!(\"CARGO_MANIFEST_DIR\")\n")])?;
+    let (out, _) = wf_new(&root, &repo, "feat")?;
+    let is_written = repo.join(".wf-ignore").exists();
+    std::fs::remove_dir_all(&root)?;
+    assert!(!wrote(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!is_written);
+    Ok(())
+}
+
+#[test]
+fn wf_new_from_linked_worktree_writes_wf_ignore_there_and_uses_it() -> TestResult {
+    let (root, repo) = repo("linked", &[("Cargo.toml", ""), ("build.rs", "const DIR: &str = env!(\"CARGO_MANIFEST_DIR\");")])?;
+    let linked = root.join("linked");
+    git(&repo, &["worktree", "add", "-q", "-b", "linked", linked.to_str().ok_or("temp path is not UTF-8")?])?;
+    write(&linked, "target/debug/x", "")?;
+    let (out, wt) = wf_new(&root, &linked, "feat")?;
+    let written = std::fs::read_to_string(linked.join(".wf-ignore"));
+    let is_written_in_main = repo.join(".wf-ignore").exists();
+    let is_target_copied = wt.join("target").exists();
+    std::fs::remove_dir_all(&root)?;
+    assert!(wrote(&out), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(written?.ends_with("\n/target/\n"));
+    assert!(!is_written_in_main);
+    assert!(!is_target_copied);
+    Ok(())
+}
+
+#[test]
+fn wf_new_copies_fifos_in_whole_cloned_and_per_file_folders() -> TestResult {
+    let (root, repo) = repo("fifo", &[("README.md", "")])?;
+    write(&repo, ".wf-ignore", "skipme/\n")?;
+    write(&repo, "per-file/skipme/x", "")?;
+    std::fs::create_dir(repo.join("whole"))?;
+    let made = Command::new("mkfifo").arg(repo.join("per-file/fifo")).arg(repo.join("whole/fifo")).status()?;
+    let (_, wt) = wf_new(&root, &repo, "feat")?;
+    let per_file = std::fs::symlink_metadata(wt.join("per-file/fifo"));
+    let whole = std::fs::symlink_metadata(wt.join("whole/fifo"));
+    let is_skipme_copied = wt.join("per-file/skipme").exists();
+    std::fs::remove_dir_all(&root)?;
+    assert!(made.success());
+    assert!(per_file?.file_type().is_fifo());
+    assert!(whole?.file_type().is_fifo());
+    assert!(!is_skipme_copied);
     Ok(())
 }
 
