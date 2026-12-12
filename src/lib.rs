@@ -1401,7 +1401,8 @@ pub enum LedgerErr {
 
 impl ReclaimRecord {
     pub fn append(&self, ledger: &Path) -> Result<(), LedgerErr> {
-        let mut line = serde_json::to_vec(self)?;
+        let mut line = vec![b'\n'];
+        serde_json::to_writer(&mut line, self)?;
         line.push(b'\n');
         let write_failed = |source: std::io::Error| LedgerErr::Write { path: ledger.to_path_buf(), source };
         if let Some(folder) = ledger.parent() {
@@ -1423,7 +1424,7 @@ impl ReclaimRecord {
             let repo = record.repo.canonicalize().unwrap_or(record.repo);
             let reclaimed = by_repo.entry(repo).or_insert(Reclaimed { count: 0, freed: 0, since: record.closed_at });
             reclaimed.count += 1;
-            reclaimed.freed += record.freed;
+            reclaimed.freed = reclaimed.freed.saturating_add(record.freed);
             reclaimed.since = reclaimed.since.min(record.closed_at);
         }
         Ok(by_repo)
@@ -1853,6 +1854,35 @@ mod tests {
         assert_eq!(by_repo.len(), 2);
         assert_eq!(totals("/nonexistent/a"), Some((2, 150, 10)));
         assert_eq!(totals("/nonexistent/b"), Some((1, 7, 30)));
+        Ok(())
+    }
+
+    #[test]
+    fn reclaim_record_append_after_cut_short_line_keeps_record_whole() -> TestResult {
+        let root = std::env::temp_dir().join(format!("wf-test-ledger-cut-short-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        let ledger = root.join("reclaimed.jsonl");
+        std::fs::write(&ledger, b"{\"closed_at\":17970")?;
+        ReclaimRecord { closed_at: 40, repo: PathBuf::from("/nonexistent/a"), path: PathBuf::from("/nonexistent/a/feat"), branch: None, freed: 9, allocated: 9, is_forced: false }.append(&ledger)?;
+        let by_repo = ReclaimRecord::reclaimed_by_repo(&ledger)?;
+        std::fs::remove_dir_all(&root)?;
+        let totals = by_repo.get(Path::new("/nonexistent/a")).map(|reclaimed| (reclaimed.count, reclaimed.freed, reclaimed.since));
+        assert_eq!(totals, Some((1, 9, 40)));
+        Ok(())
+    }
+
+    #[test]
+    fn reclaimed_by_repo_caps_freed_total_at_max() -> TestResult {
+        let root = std::env::temp_dir().join(format!("wf-test-ledger-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ledger = root.join("reclaimed.jsonl");
+        let record = |freed: u64| ReclaimRecord { closed_at: 10, repo: PathBuf::from("/nonexistent/a"), path: PathBuf::from("/nonexistent/a/feat"), branch: None, freed, allocated: freed, is_forced: false };
+        record(u64::MAX).append(&ledger)?;
+        record(1).append(&ledger)?;
+        let by_repo = ReclaimRecord::reclaimed_by_repo(&ledger)?;
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(by_repo.get(Path::new("/nonexistent/a")).map(|reclaimed| reclaimed.freed), Some(u64::MAX));
         Ok(())
     }
 

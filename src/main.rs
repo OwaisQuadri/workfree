@@ -139,8 +139,8 @@ fn status(is_all: bool) -> Result<(), WorktreeErr> {
         saved[owner].count += 1;
         match storage {
             Ok(storage) => {
-                saved[owner].allocated += storage.allocated;
-                saved[owner].saved += storage.storage_saved();
+                saved[owner].allocated = saved[owner].allocated.saturating_add(storage.allocated);
+                saved[owner].saved = saved[owner].saved.saturating_add(storage.storage_saved());
             }
             Err(e) => eprintln!("wf: {}", match e.source() { Some(source) => format!("{e}: {source}"), None => e.to_string() }),
         }
@@ -156,8 +156,8 @@ fn status(is_all: bool) -> Result<(), WorktreeErr> {
         println!("{} · {} · {} reclaimed", format_path(repo), saved_line(*saved), format_bytes(freed));
     }
     if !paths.is_empty() { println!() }
-    let total_saved = saved.iter().fold(Saved::default(), |total, saved| Saved { count: total.count + saved.count, allocated: total.allocated + saved.allocated, saved: total.saved + saved.saved });
-    let total_reclaimed = reclaimed.values().copied().reduce(|total, reclaimed| Reclaimed { count: total.count + reclaimed.count, freed: total.freed + reclaimed.freed, since: total.since.min(reclaimed.since) });
+    let total_saved = saved.iter().fold(Saved::default(), |total, saved| Saved { count: total.count + saved.count, allocated: total.allocated.saturating_add(saved.allocated), saved: total.saved.saturating_add(saved.saved) });
+    let total_reclaimed = reclaimed.values().copied().reduce(|total, reclaimed| Reclaimed { count: total.count + reclaimed.count, freed: total.freed.saturating_add(reclaimed.freed), since: total.since.min(reclaimed.since) });
     println!("{}", saved_line(total_saved));
     println!("{}", reclaimed_line(total_reclaimed));
     Ok(())

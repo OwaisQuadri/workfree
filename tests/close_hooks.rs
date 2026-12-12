@@ -60,9 +60,9 @@ fn close_refusal_that_suggests_force_warns_force_skips_checkpoint_unless_turned_
     let rebase = git(&wt, &["rev-parse", "--git-path", "rebase-merge"])?;
     std::fs::create_dir_all(wt.join(String::from_utf8(rebase)?.trim_end()))?;
     let warning = "wf: --force skips the checkpoint: uncommitted work is deleted.";
-    let shown = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&repo).args(["close", "feat"]).output()?;
+    let shown = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&repo).env("HOME", &root).args(["close", "feat"]).output()?;
     git(&repo, &["config", "wf.forceWarning", "false"])?;
-    let hidden = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&repo).args(["close", "feat"]).output()?;
+    let hidden = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&repo).env("HOME", &root).args(["close", "feat"]).output()?;
     std::fs::remove_dir_all(&root)?;
     let shown = String::from_utf8(shown.stderr)?;
     let hidden = String::from_utf8(hidden.stderr)?;
