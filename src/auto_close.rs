@@ -1,8 +1,8 @@
-use std::{collections::HashMap, ffi::{CStr, OsStr}, fs::{File, OpenOptions, create_dir_all}, os::unix::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, SystemTime}};
+use std::{collections::{HashMap, HashSet}, ffi::{CStr, OsStr}, fs::{File, OpenOptions, create_dir_all}, os::unix::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, SystemTime}};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use workfree_rust::{ReadErr, Worktree, WorktreeErr, make_dirs_owner_writable, newest_change, reset_index_after_checkpoint};
+use workfree_rust::{ReadErr, Worktree, WorktreeErr, known_repositories, make_dirs_owner_writable, newest_change, remember_repository, reset_index_after_checkpoint};
 
 use crate::{describe_close, record_close, support_file};
 
@@ -198,17 +198,30 @@ fn main_checkout_of(dir: &Path) -> Option<PathBuf> {
     common.parent().map(Path::to_path_buf)
 }
 
-pub fn repo_due_for_check() -> Option<PathBuf> {
-    if std::env::var_os(OFF_VARIABLE).is_some() || std::env::var_os("GIT_DIR").is_some() { return None }
-    let file = support_file("auto-close.json")?;
-    let repo = std::env::current_dir().ok().and_then(|dir| main_checkout_of(&dir));
+pub fn repos_due_for_check() -> Vec<PathBuf> {
+    if std::env::var_os("GIT_DIR").is_some() { return Vec::new() }
+    let current = std::env::current_dir().ok().and_then(|dir| main_checkout_of(&dir));
+    let repositories = support_file("repositories");
+    if let (Some(repo), Some(repositories)) = (&current, &repositories) {
+        let _ = remember_repository(repositories, repo);
+    }
+    if std::env::var_os(OFF_VARIABLE).is_some() { return Vec::new() }
+    let Some(file) = support_file("auto-close.json") else { return Vec::new() };
     let state = State::load(&file);
     if state.repos.values().any(|repo_state| !repo_state.pending.is_empty()) {
-        print_pending(repo.as_deref(), &file);
+        print_pending(current.as_deref(), &file);
     }
-    let repo = repo?;
-    let is_trash_used = std::fs::read_dir(repo.join(TRASH_FOLDER)).is_ok_and(|mut entries| entries.next().is_some());
-    (is_trash_used || state.repos.get(&repo).is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS)).then_some(repo)
+    let known = repositories.map(|file| known_repositories(&file)).unwrap_or_default();
+    let mut repos: Vec<PathBuf> = current.iter().cloned()
+        .chain(known.iter().filter(|repo| repo.join(".git").is_dir()).filter_map(|repo| main_checkout_of(repo)))
+        .collect();
+    let mut seen = HashSet::new();
+    repos.retain(|repo| seen.insert(repo.clone()));
+    repos.retain(|repo| {
+        let is_current_trash_used = current.as_ref() == Some(repo) && std::fs::read_dir(repo.join(TRASH_FOLDER)).is_ok_and(|mut entries| entries.next().is_some());
+        is_current_trash_used || state.repos.get(repo).is_none_or(|repo_state| now().saturating_sub(repo_state.checked_at) >= CHECK_INTERVAL_SECONDS)
+    });
+    repos
 }
 
 fn print_pending(current: Option<&Path>, file: &Path) {
@@ -241,10 +254,10 @@ pub fn mark_active(worktree: &Path) {
     }
 }
 
-pub fn start_helper(repo: &Path) {
-    let Ok(exe) = std::env::current_exe() else { return };
+pub fn start_helper(repos: &[PathBuf]) {
+    let (Ok(exe), Some(first)) = (std::env::current_exe(), repos.first()) else { return };
     let mut helper = Command::new(exe);
-    helper.arg("auto-close").arg(repo).current_dir(repo).env(OFF_VARIABLE, "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    helper.arg("auto-close").args(repos).current_dir(first).env(OFF_VARIABLE, "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: the closure runs in the forked child before exec and only calls setsid, which is async-signal-safe.
     unsafe {
         helper.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
@@ -252,18 +265,24 @@ pub fn start_helper(repo: &Path) {
     let _ = helper.spawn();
 }
 
-pub fn run_helper(repo: &Path) {
+pub fn run_helper(repos: &[PathBuf]) {
     let (Some(_lock), Some(file)) = (lock(), support_file("auto-close.json")) else { return };
-    let mut state = State::load(&file);
+    for repo in repos {
+        check_repo(repo, &file);
+    }
+}
+
+fn check_repo(repo: &Path, file: &Path) {
+    let mut state = State::load(file);
     let now = now();
     let Ok(wts) = Worktree::list(Some(repo)) else { return };
-    recover(repo, &wts, &mut state, &file, now);
+    recover(repo, &wts, &mut state, file, now);
     let repo_state = state.repos.entry(repo.to_path_buf()).or_default();
     if now.saturating_sub(repo_state.checked_at) < CHECK_INTERVAL_SECONDS { return }
     repo_state.checked_at = now;
-    if state.save(&file).is_err() { return }
-    close_idle(repo, &mut state, &file, now);
-    let _ = state.save(&file);
+    if state.save(file).is_err() { return }
+    close_idle(repo, &mut state, file, now);
+    let _ = state.save(file);
 }
 
 fn limit(repo: &Path) -> Result<Option<Duration>, AutoCloseErr> {
