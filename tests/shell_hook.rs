@@ -227,6 +227,19 @@ fn init_help_names_the_profile_line_for_bash() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn init_help_names_zdotdir_and_xdg_config_home() -> TestResult {
+    let root = temp_root("help-vars")?;
+    let out = wf(&root, "/bin/zsh", &[], &["init", "--help"]);
+    std::fs::remove_dir_all(&root)?;
+    let out = out?;
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout)?;
+    assert!(help.contains("zsh, $ZDOTDIR/.zshrc (or ~/.zshrc if ZDOTDIR is not set): eval"));
+    assert!(help.contains("fish, $XDG_CONFIG_HOME/fish/config.fish (or ~/.config/fish/config.fish if XDG_CONFIG_HOME is not set): wf init fish | source"));
+    Ok(())
+}
+
 fn hook_session(name: &str, shell: &Path, shell_args: &[&str], script: &str) -> Result<(Output, PathBuf, PathBuf), Box<dyn std::error::Error>> {
     let root = temp_root(name)?;
     let bin = root.join("bin");

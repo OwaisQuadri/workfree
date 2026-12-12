@@ -58,7 +58,11 @@ case ":$PATH:" in
         LOGIN_SHELL="${SHELL:-}"
         case "${LOGIN_SHELL##*/}" in
             zsh)
-                STARTUP_FILE='~/.zshrc'
+                if [ -n "${ZDOTDIR:-}" ]; then
+                    STARTUP_FILE="$ZDOTDIR/.zshrc"
+                else
+                    STARTUP_FILE='~/.zshrc'
+                fi
                 HOOK_LINE='eval "$(wf init zsh)"'
                 ;;
             bash)
@@ -66,7 +70,11 @@ case ":$PATH:" in
                 HOOK_LINE='eval "$(wf init bash)"'
                 ;;
             fish)
-                STARTUP_FILE='~/.config/fish/config.fish'
+                if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+                    STARTUP_FILE="$XDG_CONFIG_HOME/fish/config.fish"
+                else
+                    STARTUP_FILE='~/.config/fish/config.fish'
+                fi
                 PATH_LINE="fish_add_path \"$INSTALL_DIR\""
                 HOOK_LINE='wf init fish | source'
                 ;;

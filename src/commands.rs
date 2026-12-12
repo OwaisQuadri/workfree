@@ -50,7 +50,7 @@ pub enum Command {
     },
     #[command(
         about = "Print or install the shell hook that lets `wf open`, `wf new --open`, and `wf close` change directory",
-        long_about = "Print the shell hook that lets `wf open`, `wf new --open`, and `wf close` change the directory of your shell.\n\nWith --install, add the hook to the startup file of the shell. To add it by hand, put this line at the end of that file:\n  zsh, ~/.zshrc: eval \"$(wf init zsh)\"\n  bash, ~/.bash_profile: eval \"$(wf init bash)\"\n  fish, ~/.config/fish/config.fish: wf init fish | source\n\nFor bash, if ~/.bash_profile does not exist yet, first add this line, so bash keeps reading ~/.profile: [ -f ~/.profile ] && . ~/.profile (if you have ~/.bash_login, use the same line with ~/.bash_login instead)."
+        long_about = "Print the shell hook that lets `wf open`, `wf new --open`, and `wf close` change the directory of your shell.\n\nWith --install, add the hook to the startup file of the shell. To add it by hand, put this line at the end of that file:\n  zsh, $ZDOTDIR/.zshrc (or ~/.zshrc if ZDOTDIR is not set): eval \"$(wf init zsh)\"\n  bash, ~/.bash_profile: eval \"$(wf init bash)\"\n  fish, $XDG_CONFIG_HOME/fish/config.fish (or ~/.config/fish/config.fish if XDG_CONFIG_HOME is not set): wf init fish | source\n\nFor bash, if ~/.bash_profile does not exist yet, first add this line, so bash keeps reading ~/.profile: [ -f ~/.profile ] && . ~/.profile (if you have ~/.bash_login, use the same line with ~/.bash_login instead)."
     )]
     Init {
         #[arg(help = "shell to print or install the hook for (default: the shell in $SHELL)")]
