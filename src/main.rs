@@ -4,7 +4,7 @@ use commands::*;
 use std::process::ExitCode;
 use std::{collections::HashSet, error::Error, path::{Path, PathBuf}, time::{Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ ReclaimRecord, Reclaimed, Worktree, WorktreeErr, is_force_warning_on, known_repositories, load_cache, measure_all, remember_repository, save };
+use workfree_rust::{ Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, is_force_warning_on, known_repositories, load_cache, measure_all, remember_repository, save };
 
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -266,8 +266,9 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::Close { id, is_forced } => {
+        Command::Close { id, is_forced, is_offloading } => {
             let mut main_path = None;
+            let mut progress = |message: &str| eprintln!("wf: {message}");
             let closed = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| {
@@ -281,18 +282,26 @@ fn main() -> ExitCode {
                     let name = target.name();
                     let return_dir = Worktree::containing(&wts, &cwd).is_some_and(|wt| wt.path == target.path).then(|| main.path.clone());
                     let repo = main_checkout(&wts).ok_or(WorktreeErr::NotGitRepo)?;
-                    let closed = target.close(&wts, *is_forced)?;
+                    let closed = target.close(&wts, *is_forced, is_offloading.then_some(&mut progress as &mut dyn FnMut(&str)))?;
                     Ok((name, closed, return_dir, repo, target.path.clone(), target.branch.clone()))
                 });
             match closed {
                 Ok((name, closed, return_dir, repo, path, branch)) => {
                     let mut saved: Vec<String> = closed.checkpoint.iter().map(|sha| format!("checkpoint {sha}")).collect();
                     saved.extend(closed.nested_checkpoints.iter().map(|nested| format!("{} checkpoint {} -> {}", nested.path.display(), nested.sha, nested.branch)));
-                    let reclaimed = closed.storage.map(|storage| format!(" · {} reclaimed", format_bytes(storage.private))).unwrap_or_default();
+                    let offloaded = match &closed.offload {
+                        Some(Offload::Deleted { remote, is_pushed: true } | Offload::Kept { pushed_to: Some(remote), .. }) => format!(" · pushed to {remote}"),
+                        Some(Offload::Deleted { remote, is_pushed: false }) => format!(" · already on {remote}"),
+                        _ => String::new(),
+                    };
+                    let reclaimed = closed.storage.map(|storage| format!(" · {} reclaimed", format_bytes(storage.private.saturating_add_signed(closed.objects_freed)))).unwrap_or_default();
                     if saved.is_empty() {
-                        eprintln!("wf: closed {name}{reclaimed}");
+                        eprintln!("wf: closed {name}{offloaded}{reclaimed}");
                     } else {
-                        eprintln!("wf: closed {name} ({}){reclaimed}", saved.join("; "));
+                        eprintln!("wf: closed {name} ({}){offloaded}{reclaimed}", saved.join("; "));
+                    }
+                    if let Some(Offload::Kept { reason, .. }) = &closed.offload {
+                        eprintln!("wf: kept branch {name}: {reason}");
                     }
                     let mut cache = load_cache();
                     if cache.remove(&path).is_some() {
@@ -300,7 +309,7 @@ fn main() -> ExitCode {
                     }
                     if let Some(storage) = closed.storage && let Some(ledger) = support_file("reclaimed.jsonl") {
                         let closed_at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
-                        let record = ReclaimRecord { closed_at, repo, path, branch, freed: storage.private, allocated: storage.allocated, is_forced: *is_forced };
+                        let record = ReclaimRecord { closed_at, repo, path, branch, freed: storage.private, allocated: storage.allocated, is_forced: *is_forced, objects_freed: closed.objects_freed };
                         if let Err(e) = record.append(&ledger) {
                             eprintln!("wf: warning: {e}");
                         }

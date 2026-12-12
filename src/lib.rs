@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::Write, os::unix::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc::Sender, time::Duration};
+use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::Sender}, time::{Duration, Instant}};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::fs::FileType;
@@ -26,6 +26,105 @@ pub struct Closed {
     pub checkpoint: Option<String>,
     pub nested_checkpoints: Vec<NestedCheckpoint>,
     pub storage: Option<WorktreeStorage>,
+    pub offload: Option<Offload>,
+    pub objects_freed: i64,
+}
+
+pub enum Offload {
+    Deleted { remote: String, is_pushed: bool },
+    Kept { pushed_to: Option<String>, reason: KeptReason },
+}
+
+#[derive(Error, Debug)]
+pub enum KeptReason {
+    #[error("no upstream and no origin remote")]
+    NoRemote,
+
+    #[error("it is the default branch of {0}")]
+    DefaultBranch(String),
+
+    #[error("it is checked out in {}", .0.display())]
+    CheckedOut(PathBuf),
+
+    #[error("{remote}/{branch} has commits that {branch} does not have")]
+    Diverged { remote: String, branch: String },
+
+    #[error("could not push to {remote}: {reason}")]
+    PushFailed { remote: String, reason: String },
+
+    #[error("the push to {0} took longer than 30 s")]
+    PushTimedOut(String),
+
+    #[error("pushed to {remote}, but could not delete it: {error}")]
+    DeleteAfterPushFailed { remote: String, error: Box<WorktreeErr> },
+
+    #[error("{remote} already has it, but could not delete it: {error}")]
+    DeleteFailed { remote: String, error: Box<WorktreeErr> },
+
+    #[error(transparent)]
+    Local(Box<WorktreeErr>),
+}
+
+const REMOTE_DEADLINE: Duration = Duration::from_secs(30);
+
+#[derive(Error, Debug)]
+enum RunErr {
+    #[error("the command took too long")]
+    TimedOut,
+
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+fn run_with_deadline(mut cmd: Command, deadline: Duration) -> Result<Output, RunErr> {
+    let mut stdout = unlinked_temp_file()?;
+    let mut stderr = unlinked_temp_file()?;
+    cmd.stdin(Stdio::null()).stdout(stdout.try_clone()?).stderr(stderr.try_clone()?).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never");
+    // SAFETY: the closure runs in the forked child before exec and only calls setsid, which is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut child = cmd.spawn()?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? { break status }
+        if started.elapsed() >= deadline {
+            if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: setsid made the child the leader of its own process group, so group names only the child and its descendants.
+                unsafe { libc::killpg(group, libc::SIGKILL) };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RunErr::TimedOut)
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let read_back = |file: &mut std::fs::File| -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    Ok(Output { status, stdout: read_back(&mut stdout)?, stderr: read_back(&mut stderr)? })
+}
+
+fn unlinked_temp_file() -> std::io::Result<std::fs::File> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!("wf-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+fn loose_objects_size(dir: &Path) -> Option<u64> {
+    let counted = git(dir, &["count-objects", "-v"]).ok()?;
+    let kib = counted.split(|b| *b == b'\n').find_map(|line| line.strip_prefix(b"size: "))?;
+    std::str::from_utf8(kib).ok()?.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+fn is_index_locked(common: &Path) -> bool {
+    let is_locked = |dir: &Path| std::fs::symlink_metadata(dir.join("index.lock")).is_ok();
+    is_locked(common) || std::fs::read_dir(common.join("worktrees")).is_ok_and(|entries| entries.flatten().any(|entry| is_locked(&entry.path())))
 }
 
 pub struct NestedCheckpoint {
@@ -418,7 +517,7 @@ impl Worktree {
         }
     }
 
-    pub fn close(&self, worktrees: &[Worktree], is_forced: bool) -> Result<Closed, WorktreeErr> {
+    pub fn close(&self, worktrees: &[Worktree], is_forced: bool, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
         if self.is_main { return Err(WorktreeErr::CannotCloseMain) }
         if self.is_locked { return Err(WorktreeErr::Locked(self.path.clone())) }
         let main = worktrees.iter().find(|wt| wt.is_main).ok_or(WorktreeErr::NotGitRepo)?;
@@ -433,10 +532,9 @@ impl Worktree {
         if let Some(inner) = repositories.iter().chain(&folders).find(|dir| std::fs::metadata(dir).is_ok_and(|m| registered.contains(&(m.dev(), m.ino())))) {
             return Err(WorktreeErr::ContainsWorktree { path: self.path.clone(), inner: inner.clone() })
         }
+        let objects_before = loose_objects_size(&main.path);
         if is_forced {
-            let storage = self.storage_used().ok();
-            self.remove(main)?;
-            return Ok(Closed { checkpoint: None, nested_checkpoints: Vec::new(), storage })
+            return self.finish_close(main, None, Vec::new(), objects_before, offload_progress)
         }
         if let Some(first) = folders.first() {
             return Err(WorktreeErr::NestedRepository { path: self.path.clone(), nested: first.clone() })
@@ -478,12 +576,126 @@ impl Worktree {
             git(&self.path, &without_hooks(&no_hooks, &["update-ref", "-m", "wf: checkpoint", &format!("refs/heads/{branch}"), &checkpoint.commit, checkpoint.head.as_deref().unwrap_or("")]))?;
             short_sha(&self.path, &no_hooks, &checkpoint.commit)
         }).transpose()?;
+        self.finish_close(main, checkpoint, nested_checkpoints, objects_before, offload_progress)
+    }
+
+    fn finish_close(&self, main: &Worktree, checkpoint: Option<String>, nested_checkpoints: Vec<NestedCheckpoint>, objects_before: Option<u64>, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
         let storage = self.storage_used().ok();
         self.remove(main).map_err(|e| match &checkpoint {
             Some(sha) => WorktreeErr::RemoveAfterCheckpoint { sha: sha.clone(), source: Box::new(e) },
             None => e,
         })?;
-        Ok(Closed { checkpoint, nested_checkpoints, storage })
+        let offload = match (offload_progress, &self.branch) {
+            (Some(progress), Some(branch)) => main.offload(branch, progress).unwrap_or_else(|e| Some(Offload::Kept { pushed_to: None, reason: KeptReason::Local(Box::new(e)) })),
+            _ => None,
+        };
+        let objects_freed = objects_before.zip(loose_objects_size(&main.path)).map_or(0, |(before, after)| i64::try_from(i128::from(before) - i128::from(after)).unwrap_or(0));
+        Ok(Closed { checkpoint, nested_checkpoints, storage, offload, objects_freed })
+    }
+
+    fn offload(&self, branch: &str, progress: &mut dyn FnMut(&str)) -> Result<Option<Offload>, WorktreeErr> {
+        let no_hooks = no_hooks(&self.path)?;
+        let branch_ref = format!("refs/heads/{branch}");
+        let Ok(tip) = git(&self.path, &without_hooks(&no_hooks, &["rev-parse", "--verify", "-q", &format!("{branch_ref}^{{commit}}")])) else { return Ok(None) };
+        let tip = String::from_utf8(tip).map_err(|_| WorktreeErr::DecodeError)?.trim_end().to_owned();
+        let kept = |pushed_to: Option<String>, reason: KeptReason| Ok(Some(Offload::Kept { pushed_to, reason }));
+        let Some(remote) = self.push_remote(&no_hooks, &branch_ref)? else { return kept(None, KeptReason::NoRemote) };
+        if self.is_default_branch(&no_hooks, &remote, branch) { return kept(None, KeptReason::DefaultBranch(remote)) }
+        let tracking_ref = format!("refs/remotes/{remote}/{branch}");
+        let is_on_remote = self.is_on_remote(&no_hooks, &remote, &branch_ref, &tip, &tracking_ref);
+        if !is_on_remote {
+            progress(&format!("pushing {branch} to {remote}…"));
+            if let Err(reason) = self.push_branch(&remote, branch, &tip) { return kept(None, reason) }
+        }
+        let pushed_to = (!is_on_remote).then(|| remote.clone());
+        if let Some(wt) = Worktree::list(Some(&self.path)).unwrap_or_default().into_iter().find(|wt| wt.branch.as_deref() == Some(branch)) {
+            return kept(pushed_to, KeptReason::CheckedOut(wt.path))
+        }
+        if let Err(error) = self.delete_offloaded(&no_hooks, &branch_ref, &tip, &tracking_ref).map_err(Box::new) {
+            let reason = if is_on_remote { KeptReason::DeleteFailed { remote, error } } else { KeptReason::DeleteAfterPushFailed { remote, error } };
+            return kept(pushed_to, reason)
+        }
+        progress("freeing space…");
+        let _ = self.free_unique_objects(&no_hooks, &tip);
+        Ok(Some(Offload::Deleted { remote, is_pushed: !is_on_remote }))
+    }
+
+    fn push_remote(&self, no_hooks: &[OsString], branch_ref: &str) -> Result<Option<String>, WorktreeErr> {
+        let remote = git(&self.path, &without_hooks(no_hooks, &["for-each-ref", "--format=%(push:remotename)", branch_ref]))?;
+        let remote = String::from_utf8(remote).map_err(|_| WorktreeErr::DecodeError)?.trim_end().to_owned();
+        if !remote.is_empty() && remote != "." { return Ok(Some(remote)) }
+        let is_origin_present = git(&self.path, &without_hooks(no_hooks, &["config", "--get", "remote.origin.url"])).is_ok();
+        Ok(is_origin_present.then(|| "origin".to_owned()))
+    }
+
+    fn is_default_branch(&self, no_hooks: &[OsString], remote: &str, branch: &str) -> bool {
+        match git(&self.path, &without_hooks(no_hooks, &["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")])) {
+            Ok(head) => head.trim_ascii_end() == format!("refs/remotes/{remote}/{branch}").as_bytes(),
+            Err(_) => branch == "main" || branch == "master",
+        }
+    }
+
+    fn is_on_remote(&self, no_hooks: &[OsString], remote: &str, branch_ref: &str, tip: &str, tracking_ref: &str) -> bool {
+        let is_ancestor = |commit: &str| git(&self.path, &without_hooks(no_hooks, &["merge-base", "--is-ancestor", tip, commit])).is_ok();
+        if !is_ancestor(tracking_ref) { return false }
+        let mut ls_remote = Command::new("git");
+        ls_remote.current_dir(&self.path).env_remove("GIT_CONFIG").args(no_hooks).args(["ls-remote", remote, branch_ref]);
+        let Ok(listed) = run_with_deadline(ls_remote, REMOTE_DEADLINE) else { return false };
+        let suffix = format!("\t{branch_ref}");
+        let server_tip = listed.status.success().then(|| String::from_utf8_lossy(&listed.stdout).lines().find_map(|line| line.strip_suffix(&suffix).map(str::to_owned))).flatten();
+        server_tip.is_some_and(|server_tip| is_ancestor(&server_tip))
+    }
+
+    fn push_branch(&self, remote: &str, branch: &str, tip: &str) -> Result<(), KeptReason> {
+        let mut push = Command::new("git");
+        push.current_dir(&self.path).env_remove("GIT_CONFIG").args(["push", "--porcelain", "--recurse-submodules=no", remote, &format!("{tip}:refs/heads/{branch}")]);
+        let out = run_with_deadline(push, REMOTE_DEADLINE).map_err(|e| match e {
+            RunErr::TimedOut => KeptReason::PushTimedOut(remote.to_owned()),
+            RunErr::Io(e) => KeptReason::PushFailed { remote: remote.to_owned(), reason: e.to_string() },
+        })?;
+        if out.status.success() { return Ok(()) }
+        let is_rejected = String::from_utf8_lossy(&out.stdout).lines().any(|line| line.starts_with('!') && (line.ends_with("(non-fast-forward)") || line.ends_with("(fetch first)")));
+        if is_rejected { return Err(KeptReason::Diverged { remote: remote.to_owned(), branch: branch.to_owned() }) }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = stderr.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("git push failed").to_owned();
+        Err(KeptReason::PushFailed { remote: remote.to_owned(), reason })
+    }
+
+    fn delete_offloaded(&self, no_hooks: &[OsString], branch_ref: &str, tip: &str, tracking_ref: &str) -> Result<(), WorktreeErr> {
+        let current = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--verify", "-q", branch_ref]))?;
+        if current.trim_ascii_end() != tip.as_bytes() { return Err(WorktreeErr::BranchMoved(branch_ref.to_owned())) }
+        let branch = branch_ref.trim_start_matches("refs/heads/");
+        git(&self.path, &without_hooks(no_hooks, &["branch", "-D", branch]))?;
+        git(&self.path, &without_hooks(no_hooks, &["update-ref", "-d", tracking_ref]))?;
+        Ok(())
+    }
+
+    fn free_unique_objects(&self, no_hooks: &[OsString], tip: &str) -> Result<(), WorktreeErr> {
+        let objects = self.path.join(git_path(&self.path, "objects")?);
+        let common = git(&self.path, &without_hooks(no_hooks, &["rev-parse", "--git-common-dir"]))?;
+        let common = self.path.join(OsStr::from_bytes(common.trim_ascii_end()));
+        let listed = git(&self.path, &without_hooks(no_hooks, &["rev-list", "--objects", "--no-object-names", tip, "--not", "--all", "--reflog", "--indexed-objects"]))?;
+        let candidates: HashMap<&[u8], (PathBuf, (i64, i64))> = listed.split(|b| *b == b'\n')
+            .filter_map(|sha| {
+                let (fanout, rest) = sha.split_at_checked(2)?;
+                let path = objects.join(OsStr::from_bytes(fanout)).join(OsStr::from_bytes(rest));
+                let m = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
+                Some((sha, (path, (m.mtime(), m.mtime_nsec()))))
+            })
+            .collect();
+        if candidates.is_empty() || is_index_locked(&common) { return Ok(()) }
+        let unreachable = git(&self.path, &without_hooks(no_hooks, &["prune", "--dry-run", "--expire=now"]))?;
+        for line in unreachable.split(|b| *b == b'\n') {
+            let Some(space) = line.iter().position(|b| *b == b' ') else { continue };
+            let (sha, kind) = (&line[..space], &line[space + 1..]);
+            let Some((path, mtime)) = candidates.get(sha) else { continue };
+            if kind == b"commit" { continue }
+            if is_index_locked(&common) { return Ok(()) }
+            if std::fs::symlink_metadata(path).is_ok_and(|m| (m.mtime(), m.mtime_nsec()) == *mtime) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        Ok(())
     }
 
     fn plan_nested_checkpoint(&self, main: &Worktree, dir: &Path) -> Result<NestedCheckpointPlan, WorktreeErr> {
@@ -1193,6 +1405,9 @@ pub enum WorktreeErr {
     #[error("invalid .wf-ignore: {0}")]
     WfIgnoreInvalid(ignore::Error),
 
+    #[error("{0} moved during the close")]
+    BranchMoved(String),
+
     #[error("could not measure {path}")]
     StorageMeasurementError {
         path: PathBuf,
@@ -1370,6 +1585,8 @@ pub struct ReclaimRecord {
     pub freed: u64,
     pub allocated: u64,
     pub is_forced: bool,
+    #[serde(default)]
+    pub objects_freed: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -1424,7 +1641,7 @@ impl ReclaimRecord {
             let repo = record.repo.canonicalize().unwrap_or(record.repo);
             let reclaimed = by_repo.entry(repo).or_insert(Reclaimed { count: 0, freed: 0, since: record.closed_at });
             reclaimed.count += 1;
-            reclaimed.freed = reclaimed.freed.saturating_add(record.freed);
+            reclaimed.freed = reclaimed.freed.saturating_add(record.freed.saturating_add_signed(record.objects_freed));
             reclaimed.since = reclaimed.since.min(record.closed_at);
         }
         Ok(by_repo)
@@ -1777,7 +1994,7 @@ mod tests {
         std::fs::write(wt.path.join("a"), "edited")?;
         std::fs::write(wt.path.join("new"), "untracked")?;
         std::fs::write(wt.path.join("build.log"), "ignored")?;
-        let checkpoint = wt.close(&Worktree::list(Some(&repo))?, false)?.checkpoint;
+        let checkpoint = wt.close(&Worktree::list(Some(&repo))?, false, None)?.checkpoint;
         assert!(checkpoint.is_some());
         assert!(!wt.path.exists());
         assert_eq!(git(&repo, &["log", "-1", "--format=%s", "feat"])?, b"wf: checkpoint\n");
@@ -1802,7 +2019,7 @@ mod tests {
     fn close(repo: &Path, path: &Path, is_forced: bool) -> Result<Option<String>, WorktreeErr> {
         let wts = Worktree::list(Some(repo))?;
         let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
-        wt.close(&wts, is_forced).map(|closed| closed.checkpoint)
+        wt.close(&wts, is_forced, None).map(|closed| closed.checkpoint)
     }
 
     #[test]
@@ -1815,7 +2032,7 @@ mod tests {
             let wts = Worktree::list(Some(&repo))?;
             let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
             let before = wt.storage_used()?;
-            let closed = wt.close(&wts, is_forced)?;
+            let closed = wt.close(&wts, is_forced, None)?;
             assert!(!path.exists());
             assert_eq!(closed.storage.map(|storage| (storage.allocated, storage.private)), Some((before.allocated, before.private)));
         }
@@ -1843,7 +2060,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("wf-test-ledger-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ledger = root.join("workfree/reclaimed.jsonl");
-        let record = |repo: &str, closed_at: u64, freed: u64| ReclaimRecord { closed_at, repo: PathBuf::from(repo), path: Path::new(repo).join("feat"), branch: Some("feat".to_owned()), freed, allocated: freed * 4, is_forced: false };
+        let record = |repo: &str, closed_at: u64, freed: u64| ReclaimRecord { closed_at, repo: PathBuf::from(repo), path: Path::new(repo).join("feat"), branch: Some("feat".to_owned()), freed, allocated: freed * 4, is_forced: false, objects_freed: 0 };
         record("/nonexistent/a", 20, 100).append(&ledger)?;
         std::fs::OpenOptions::new().append(true).open(&ledger)?.write_all(b"{\"closed_at\": oops\n\xff\n")?;
         record("/nonexistent/a", 10, 50).append(&ledger)?;
@@ -1864,7 +2081,7 @@ mod tests {
         std::fs::create_dir_all(&root)?;
         let ledger = root.join("reclaimed.jsonl");
         std::fs::write(&ledger, b"{\"closed_at\":17970")?;
-        ReclaimRecord { closed_at: 40, repo: PathBuf::from("/nonexistent/a"), path: PathBuf::from("/nonexistent/a/feat"), branch: None, freed: 9, allocated: 9, is_forced: false }.append(&ledger)?;
+        ReclaimRecord { closed_at: 40, repo: PathBuf::from("/nonexistent/a"), path: PathBuf::from("/nonexistent/a/feat"), branch: None, freed: 9, allocated: 9, is_forced: false, objects_freed: 0 }.append(&ledger)?;
         let by_repo = ReclaimRecord::reclaimed_by_repo(&ledger)?;
         std::fs::remove_dir_all(&root)?;
         let totals = by_repo.get(Path::new("/nonexistent/a")).map(|reclaimed| (reclaimed.count, reclaimed.freed, reclaimed.since));
@@ -1877,12 +2094,37 @@ mod tests {
         let root = std::env::temp_dir().join(format!("wf-test-ledger-overflow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ledger = root.join("reclaimed.jsonl");
-        let record = |freed: u64| ReclaimRecord { closed_at: 10, repo: PathBuf::from("/nonexistent/a"), path: PathBuf::from("/nonexistent/a/feat"), branch: None, freed, allocated: freed, is_forced: false };
+        let record = |freed: u64| ReclaimRecord { closed_at: 10, repo: PathBuf::from("/nonexistent/a"), path: PathBuf::from("/nonexistent/a/feat"), branch: None, freed, allocated: freed, is_forced: false, objects_freed: 0 };
         record(u64::MAX).append(&ledger)?;
         record(1).append(&ledger)?;
         let by_repo = ReclaimRecord::reclaimed_by_repo(&ledger)?;
         std::fs::remove_dir_all(&root)?;
         assert_eq!(by_repo.get(Path::new("/nonexistent/a")).map(|reclaimed| reclaimed.freed), Some(u64::MAX));
+        Ok(())
+    }
+
+    #[test]
+    fn reclaimed_by_repo_reads_record_without_objects_freed_and_nets_objects_freed() -> TestResult {
+        let root = std::env::temp_dir().join(format!("wf-test-ledger-objects-freed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        let ledger = root.join("reclaimed.jsonl");
+        std::fs::write(&ledger, b"{\"closed_at\":10,\"repo\":\"/nonexistent/a\",\"path\":\"/nonexistent/a/feat\",\"branch\":null,\"freed\":100,\"allocated\":100,\"is_forced\":false}\n")?;
+        ReclaimRecord { closed_at: 20, repo: PathBuf::from("/nonexistent/a"), path: PathBuf::from("/nonexistent/a/feat"), branch: None, freed: 50, allocated: 50, is_forced: false, objects_freed: -30 }.append(&ledger)?;
+        let by_repo = ReclaimRecord::reclaimed_by_repo(&ledger)?;
+        std::fs::remove_dir_all(&root)?;
+        assert_eq!(by_repo.get(Path::new("/nonexistent/a")).map(|reclaimed| (reclaimed.count, reclaimed.freed)), Some((2, 120)));
+        Ok(())
+    }
+
+    #[test]
+    fn run_with_deadline_kills_command_past_deadline() -> TestResult {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        let started = Instant::now();
+        let ran = run_with_deadline(sleep, Duration::from_millis(100));
+        assert!(matches!(ran, Err(RunErr::TimedOut)));
+        assert!(started.elapsed() < Duration::from_secs(2));
         Ok(())
     }
 
@@ -2004,7 +2246,7 @@ mod tests {
         std::fs::write(copy.join("u"), "untracked")?;
         let branches = git(&main_copy, &["for-each-ref"])?;
         let wts = Worktree::list(Some(&repo))?;
-        let closed = Worktree::find(&wts, "feat").ok_or("no feat worktree")?.close(&wts, false)?;
+        let closed = Worktree::find(&wts, "feat").ok_or("no feat worktree")?.close(&wts, false, None)?;
         assert!(!wt.exists());
         assert_eq!(closed.nested_checkpoints.iter().map(|n| (n.path.clone(), n.branch.clone())).collect::<Vec<_>>(), vec![(relative, "wf/checkpoint/feat".to_owned())]);
         assert_eq!(git(&main_copy, &["show", "wf/checkpoint/feat:n"])?, b"edited");
@@ -2193,7 +2435,7 @@ mod tests {
         let earlier = earlier.trim_end();
         git(&copy, &["push", "-q", &main_copy.display().to_string(), &format!("{earlier}:refs/heads/wf/checkpoint/feat")])?;
         let wts = Worktree::list(Some(&repo))?;
-        let closed = Worktree::find(&wts, "feat").ok_or("no feat worktree")?.close(&wts, false)?;
+        let closed = Worktree::find(&wts, "feat").ok_or("no feat worktree")?.close(&wts, false, None)?;
         assert_eq!(git(&main_copy, &["rev-parse", "wf/checkpoint/feat"])?, format!("{earlier}\n").into_bytes());
         assert_eq!(closed.nested_checkpoints.iter().map(|n| format!("{}\n", n.sha).into_bytes()).collect::<Vec<_>>(), vec![git(&main_copy, &["rev-parse", "--short", earlier])?]);
         assert!(!wt.exists());
@@ -2556,7 +2798,7 @@ mod tests {
         let wts = Worktree::list(Some(&repo))?;
         let current = Worktree::containing(&wts, &wt.with_file_name("FEAT").join("sub")).ok_or("no worktree contains the other-case path")?;
         assert_eq!(current.path, wt);
-        current.close(&wts, false)?;
+        current.close(&wts, false, None)?;
         assert!(!wt.exists());
         Ok(remove_temp(&repo)?)
     }

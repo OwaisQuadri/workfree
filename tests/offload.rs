@@ -1,0 +1,309 @@
+use std::{os::unix::fs::PermissionsExt, path::{Path, PathBuf}, process::{Command, Output}};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+struct Scratch {
+    root: PathBuf,
+    repo: PathBuf,
+    origin: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str, is_with_origin: bool) -> Res<Scratch> {
+        let root = std::env::temp_dir().join(format!("wf-test-offload-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("repo"))?;
+        let root = root.canonicalize()?;
+        let scratch = Scratch { repo: root.join("repo"), origin: root.join("origin.git"), root };
+        scratch.git(&scratch.repo, &["init", "-q", "-b", "main"])?;
+        scratch.git(&scratch.repo, &["config", "user.name", "a"])?;
+        scratch.git(&scratch.repo, &["config", "user.email", "a@b"])?;
+        std::fs::write(scratch.repo.join("a"), "a")?;
+        scratch.git(&scratch.repo, &["add", "."])?;
+        scratch.git(&scratch.repo, &["commit", "-qm", "base"])?;
+        if is_with_origin {
+            scratch.git(&scratch.root, &["init", "-q", "--bare", "-b", "main", "origin.git"])?;
+            scratch.git(&scratch.repo, &["remote", "add", "origin", &scratch.origin.display().to_string()])?;
+            scratch.git(&scratch.repo, &["push", "-q", "origin", "main"])?;
+            scratch.git(&scratch.repo, &["fetch", "-q", "origin"])?;
+            scratch.git(&scratch.repo, &["remote", "set-head", "origin", "main"])?;
+        }
+        Ok(scratch)
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> Res<String> {
+        let out = Command::new("git").current_dir(dir).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_CONFIG").args(args).output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into())
+        }
+        Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
+    }
+
+    fn sha(&self, dir: &Path, name: &str) -> Option<String> {
+        self.git(dir, &["rev-parse", "--verify", "-q", name]).ok()
+    }
+
+    fn is_present(&self, sha: &str) -> bool {
+        self.git(&self.repo, &["cat-file", "-e", sha]).is_ok()
+    }
+
+    fn worktree(&self, branch: &str) -> Res<PathBuf> {
+        let wt = self.root.join(branch);
+        self.git(&self.repo, &["worktree", "add", "-q", "-b", branch, &wt.display().to_string()])?;
+        Ok(wt)
+    }
+
+    fn commit_file(&self, dir: &Path, name: &str, content: &str) -> Res<String> {
+        std::fs::write(dir.join(name), content)?;
+        self.git(dir, &["add", name])?;
+        self.git(dir, &["commit", "-qm", name])?;
+        self.git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn hook(&self, name: &str, body: &str) -> Res<()> {
+        let hook = self.repo.join(".git/hooks").join(name);
+        std::fs::write(&hook, format!("#!/bin/sh\n{body}\n"))?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    fn wf(&self, args: &[&str]) -> Res<(Output, String)> {
+        let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&self.repo).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").args(args).output()?;
+        let stderr = String::from_utf8(out.stderr.clone())?;
+        assert!(out.status.success(), "{stderr}");
+        Ok((out, stderr))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn offload_pushes_checkpoint_and_deletes_branch_tracking_ref_and_config() -> TestResult {
+    let s = Scratch::new("checkpoint", true)?;
+    let wt = s.worktree("feat")?;
+    s.git(&s.repo, &["config", "branch.feat.remote", "origin"])?;
+    s.git(&s.repo, &["config", "branch.feat.merge", "refs/heads/feat"])?;
+    std::fs::write(wt.join("a"), "edited")?;
+    let (out, stderr) = s.wf(&["close", "-o", "feat"])?;
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines[..2], ["wf: pushing feat to origin…", "wf: freeing space…"], "{stderr}");
+    assert!(lines.len() == 3 && lines[2].starts_with("wf: closed feat (checkpoint ") && lines[2].contains(") · pushed to origin · "), "{stderr}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(s.git(&s.origin, &["log", "-1", "--format=%B", "feat"])?, "wf: checkpoint");
+    assert_eq!(s.git(&s.origin, &["show", "feat:a"])?, "edited");
+    assert_eq!(s.sha(&s.repo, "refs/heads/feat"), None);
+    assert_eq!(s.sha(&s.repo, "refs/remotes/origin/feat"), None);
+    assert!(s.git(&s.repo, &["config", "--get-regexp", "^branch\\.feat\\."]).is_err());
+    Ok(())
+}
+
+#[test]
+fn offload_without_checkpoint_and_with_force_pushes_branch_tip() -> TestResult {
+    let s = Scratch::new("tip", true)?;
+    let clean = s.worktree("clean")?;
+    let clean_tip = s.commit_file(&clean, "b", "b")?;
+    s.wf(&["close", "-o", "clean"])?;
+    let forced = s.worktree("forced")?;
+    let forced_tip = s.commit_file(&forced, "c", "c")?;
+    std::fs::write(forced.join("c"), "uncommitted")?;
+    s.wf(&["close", "-o", "-f", "forced"])?;
+    assert_eq!(s.sha(&s.origin, "clean"), Some(clean_tip));
+    assert_eq!(s.sha(&s.origin, "forced"), Some(forced_tip));
+    assert_eq!((s.sha(&s.repo, "refs/heads/clean"), s.sha(&s.repo, "refs/heads/forced")), (None, None));
+    Ok(())
+}
+
+#[test]
+fn offload_without_remote_keeps_branch_with_one_extra_line() -> TestResult {
+    let s = Scratch::new("no-remote", false)?;
+    let wt = s.worktree("feat")?;
+    std::fs::write(wt.join("a"), "edited")?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(lines.len() == 2 && lines[0].starts_with("wf: closed feat (checkpoint ") && !lines[0].contains("pushed"), "{stderr}");
+    assert_eq!(lines[1], "wf: kept branch feat: no upstream and no origin remote");
+    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%B", "feat"])?, "wf: checkpoint");
+    Ok(())
+}
+
+#[test]
+fn offload_keeps_branch_when_server_diverged_or_unreachable() -> TestResult {
+    let s = Scratch::new("diverged", true)?;
+    let wt = s.worktree("feat")?;
+    let other = s.git(&s.repo, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other"])?;
+    s.git(&s.repo, &["push", "-q", "origin", &format!("{other}:refs/heads/feat")])?;
+    std::fs::write(wt.join("a"), "edited")?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert_eq!(stderr.lines().last(), Some("wf: kept branch feat: origin/feat has commits that feat does not have"), "{stderr}");
+    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%B", "feat"])?, "wf: checkpoint");
+    assert_eq!(s.sha(&s.origin, "feat"), Some(other));
+    let lost = s.worktree("lost")?;
+    std::fs::write(lost.join("a"), "edited")?;
+    s.git(&s.repo, &["remote", "set-url", "origin", &s.root.join("missing.git").display().to_string()])?;
+    let (_, stderr) = s.wf(&["close", "-o", "lost"])?;
+    assert!(stderr.lines().last().is_some_and(|line| line.starts_with("wf: kept branch lost: could not push to origin: ")), "{stderr}");
+    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%B", "lost"])?, "wf: checkpoint");
+    Ok(())
+}
+
+#[test]
+fn offload_pushes_to_same_branch_name_and_to_branch_remote() -> TestResult {
+    let s = Scratch::new("upstream", true)?;
+    let main_before = s.sha(&s.origin, "main");
+    let x = s.root.join("x");
+    s.git(&s.repo, &["worktree", "add", "-q", "--track", "-b", "x", &x.display().to_string(), "origin/main"])?;
+    std::fs::write(x.join("a"), "edited")?;
+    s.wf(&["close", "-o", "x"])?;
+    assert_eq!(s.git(&s.origin, &["show", "x:a"])?, "edited");
+    assert_eq!(s.sha(&s.origin, "main"), main_before);
+    s.git(&s.root, &["init", "-q", "--bare", "-b", "main", "backup.git"])?;
+    s.git(&s.repo, &["remote", "add", "backup", &s.root.join("backup.git").display().to_string()])?;
+    let y = s.worktree("y")?;
+    s.git(&s.repo, &["config", "branch.y.remote", "backup"])?;
+    std::fs::write(y.join("a"), "edited")?;
+    let (_, stderr) = s.wf(&["close", "-o", "y"])?;
+    assert!(stderr.contains("· pushed to backup"), "{stderr}");
+    assert_eq!(s.git(&s.root.join("backup.git"), &["show", "y:a"])?, "edited");
+    assert_eq!(s.sha(&s.origin, "y"), None);
+    Ok(())
+}
+
+#[test]
+fn offload_skips_default_branch_and_detached_head_and_keeps_branch_checked_out_elsewhere() -> TestResult {
+    let s = Scratch::new("skips", true)?;
+    let main_before = s.sha(&s.origin, "main");
+    s.git(&s.repo, &["switch", "-q", "-c", "dev"])?;
+    let main_wt = s.root.join("main-wt");
+    s.git(&s.repo, &["worktree", "add", "-q", &main_wt.display().to_string(), "main"])?;
+    std::fs::write(main_wt.join("a"), "edited")?;
+    let (_, stderr) = s.wf(&["close", "-o", "main"])?;
+    assert_eq!(stderr.lines().last(), Some("wf: kept branch main: it is the default branch of origin"), "{stderr}");
+    assert_eq!(s.sha(&s.origin, "main"), main_before);
+    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%B", "main"])?, "wf: checkpoint");
+
+    let detached = s.root.join("detached");
+    s.git(&s.repo, &["worktree", "add", "-q", "--detach", &detached.display().to_string()])?;
+    let refs_before = s.git(&s.origin, &["for-each-ref"])?;
+    let (_, stderr) = s.wf(&["close", "-o", "detached"])?;
+    assert_eq!(stderr.lines().collect::<Vec<_>>().len(), 1, "{stderr}");
+    assert!(!stderr.contains("pushed"), "{stderr}");
+    assert_eq!(s.git(&s.origin, &["for-each-ref"])?, refs_before);
+
+    let feat_a = s.worktree("feat")?;
+    let feat_b = s.root.join("feat-b");
+    s.git(&s.repo, &["worktree", "add", "-q", "-f", &feat_b.display().to_string(), "feat"])?;
+    std::fs::write(feat_a.join("a"), "edited")?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert!(!feat_a.exists() && feat_b.exists());
+    assert!(stderr.contains("· pushed to origin"), "{stderr}");
+    assert_eq!(stderr.lines().last(), Some(format!("wf: kept branch feat: it is checked out in {}", feat_b.display()).as_str()), "{stderr}");
+    assert_eq!(s.sha(&s.origin, "feat"), s.sha(&s.repo, "refs/heads/feat"));
+    assert_eq!(s.git(&s.origin, &["log", "-1", "--format=%B", "feat"])?, "wf: checkpoint");
+    Ok(())
+}
+
+#[test]
+fn offload_runs_pre_push_hook_and_keeps_branch_it_rejects() -> TestResult {
+    let s = Scratch::new("hooks", true)?;
+    let marker = s.root.join("pre-push-ran");
+    let log = s.root.join("reference-transaction.log");
+    let feat = s.worktree("feat")?;
+    s.hook("pre-push", &format!("touch '{}'", marker.display()))?;
+    s.hook("reference-transaction", &format!("cat >> '{}'", log.display()))?;
+    std::fs::write(feat.join("a"), "edited")?;
+    s.wf(&["close", "-o", "feat"])?;
+    assert!(marker.exists());
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!logged.contains("refs/heads/"), "{logged}");
+    assert!(s.sha(&s.origin, "feat").is_some() && s.sha(&s.repo, "refs/heads/feat").is_none());
+
+    let blocked = s.worktree("blocked")?;
+    s.hook("pre-push", "exit 1")?;
+    std::fs::write(blocked.join("a"), "edited")?;
+    let (_, stderr) = s.wf(&["close", "-o", "blocked"])?;
+    assert!(stderr.lines().last().is_some_and(|line| line.starts_with("wf: kept branch blocked: could not push to origin: ")), "{stderr}");
+    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%B", "blocked"])?, "wf: checkpoint");
+    assert_eq!(s.sha(&s.origin, "blocked"), None);
+    Ok(())
+}
+
+#[test]
+fn offload_frees_checkpoint_trees_and_blobs_that_nothing_else_reaches() -> TestResult {
+    let s = Scratch::new("free", true)?;
+    s.git(&s.repo, &["switch", "-q", "-c", "side"])?;
+    s.commit_file(&s.repo, "side.txt", "side-content")?;
+    s.git(&s.repo, &["switch", "-q", "main"])?;
+    std::fs::write(s.repo.join("stash.txt"), "stash-content")?;
+    s.git(&s.repo, &["stash", "-q", "-u"])?;
+    let other = s.worktree("other")?;
+    std::fs::write(other.join("index.txt"), "index-content")?;
+    s.git(&other, &["add", "index.txt"])?;
+    let wt = s.worktree("feat")?;
+    let files = [("unique.txt", "unique-content"), ("side.txt", "side-content"), ("stash.txt", "stash-content"), ("index.txt", "index-content")];
+    let mut blobs = Vec::new();
+    for (name, content) in files {
+        std::fs::write(wt.join(name), content)?;
+        blobs.push(s.git(&wt, &["hash-object", name])?);
+    }
+    s.git(&s.repo, &["commit-graph", "write", "--reachable"])?;
+    s.wf(&["close", "-o", "feat"])?;
+    let commit = s.git(&s.origin, &["rev-parse", "feat"])?;
+    let tree = s.git(&s.origin, &["rev-parse", "feat^{tree}"])?;
+    assert!(s.is_present(&commit));
+    assert!(!s.is_present(&tree) && !s.is_present(&blobs[0]));
+    assert!(blobs[1..].iter().all(|blob| s.is_present(blob)));
+    s.git(&s.repo, &["fsck", "--no-progress"])?;
+    s.git(&s.repo, &["commit-graph", "verify", "--no-progress"])?;
+    Ok(())
+}
+
+#[test]
+fn offload_frees_nothing_while_another_worktree_holds_index_lock() -> TestResult {
+    let s = Scratch::new("lock", true)?;
+    s.worktree("other")?;
+    let wt = s.worktree("feat")?;
+    std::fs::write(wt.join("unique.txt"), "unique-content")?;
+    let blob = s.git(&wt, &["hash-object", "unique.txt"])?;
+    std::fs::write(s.repo.join(".git/worktrees/other/index.lock"), "")?;
+    s.wf(&["close", "-o", "feat"])?;
+    assert!(s.sha(&s.origin, "feat").is_some());
+    assert!(s.is_present(&blob));
+    Ok(())
+}
+
+#[test]
+fn close_without_offload_keeps_branch_and_pushes_nothing() -> TestResult {
+    let s = Scratch::new("plain", true)?;
+    let marker = s.root.join("pre-push-ran");
+    s.hook("pre-push", &format!("touch '{}'", marker.display()))?;
+    let wt = s.worktree("feat")?;
+    std::fs::write(wt.join("a"), "edited")?;
+    let (_, stderr) = s.wf(&["close", "feat"])?;
+    assert!(stderr.lines().count() == 1 && !stderr.contains("pushed"), "{stderr}");
+    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%B", "feat"])?, "wf: checkpoint");
+    assert_eq!(s.sha(&s.origin, "feat"), None);
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[test]
+fn offload_deletes_branch_server_already_has_without_pushing() -> TestResult {
+    let s = Scratch::new("on-server", true)?;
+    let wt = s.worktree("feat")?;
+    s.commit_file(&wt, "b", "b")?;
+    s.git(&wt, &["push", "-q", "-u", "origin", "feat"])?;
+    let server_before = s.sha(&s.origin, "feat");
+    let marker = s.root.join("pre-push-ran");
+    s.hook("pre-push", &format!("touch '{}'", marker.display()))?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert!(!marker.exists() && !stderr.contains("pushing"), "{stderr}");
+    assert!(stderr.contains("wf: closed feat · already on origin"), "{stderr}");
+    assert_eq!(s.sha(&s.origin, "feat"), server_before);
+    assert_eq!((s.sha(&s.repo, "refs/heads/feat"), s.sha(&s.repo, "refs/remotes/origin/feat")), (None, None));
+    Ok(())
+}
