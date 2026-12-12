@@ -231,21 +231,6 @@ fn main() -> ExitCode {
         Command::Init => {
             print!("{}", include_str!("init.zsh"));
         }
-
-        Command::Config { command } => {
-            match command {
-                ConfigSubcommand::Set { key: _, value: _ } => {
-
-                }
-                ConfigSubcommand::Get { key: _ } => {
-
-                }
-                ConfigSubcommand::Open => {
-
-                }
-            }
-
-        }
     }
 
     // time measurement end

@@ -35,7 +35,7 @@ pub enum Command {
     Close {
         #[arg(help = "branch or folder name of the worktree to close (default: the worktree containing the current directory)")]
         id: Option<String>,
-        #[arg(short = 'f', long = "force", help = "discard uncommitted changes instead of committing a checkpoint")]
+        #[arg(short = 'f', long = "force", help = "discard uncommitted changes instead of committing a checkpoint. Set `git config wf.forceWarning false` to hide the warning that --force deletes uncommitted work.")]
         is_forced: bool
     },
     /// cd into an existing worktree checkout
@@ -43,29 +43,6 @@ pub enum Command {
         /// The ID of the target worktree
         id: String
     },
-    /// Get or set user-configurable properties
-    Config {
-        #[command(subcommand)]
-        command: ConfigSubcommand
-    },
     #[command(about = "Print the shell integration that lets `wf open`, `wf new --open`, and `wf close` change directory")]
     Init,
-}
-
-#[derive(Subcommand)]
-pub enum ConfigSubcommand {
-    /// write config value based on a key
-    Set {
-        /// write at this key
-        key: String,
-        /// write this value (omit to use default value)
-        value: Option<String>
-    },
-    /// read config value(s)
-    Get {
-        /// read value for key
-        key: Option<String>
-    },
-    /// Open the file that controls the configuration for the current repository
-    Open
 }
