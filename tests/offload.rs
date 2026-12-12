@@ -262,6 +262,21 @@ fn offload_keeps_default_branch_when_remote_head_points_at_deleted_branch() -> T
 }
 
 #[test]
+fn offload_pushes_when_a_remote_name_cannot_hold_a_ref() -> TestResult {
+    let s = Scratch::new("bad-remote-name", true)?;
+    for remote in ["bad name", "x..y"] {
+        s.git(&s.repo, &["config", &format!("remote.{remote}.url"), &s.origin.display().to_string()])?;
+    }
+    let feat = s.worktree("feat")?;
+    let tip = s.commit_file(&feat, "f", "f")?;
+    let (_, stderr) = s.wf(&["close", "-o", "feat"])?;
+    assert!(stderr.contains("· pushed to origin"), "{stderr}");
+    assert_eq!(s.sha(&s.origin, "feat"), Some(tip));
+    assert_eq!(s.sha(&s.repo, "refs/heads/feat"), None);
+    Ok(())
+}
+
+#[test]
 fn offload_deletes_tracking_ref_of_remote_with_only_pushurl() -> TestResult {
     let s = Scratch::new("pushurl", true)?;
     s.git(&s.root, &["init", "-q", "--bare", "-b", "main", "mirror.git"])?;

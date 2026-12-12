@@ -644,7 +644,7 @@ impl Worktree {
         let remotes = git(&self.path, &without_hooks(no_hooks, &["remote"]))?;
         let remotes = String::from_utf8(remotes).map_err(|_| WorktreeErr::DecodeError)?;
         let mut is_any_head = false;
-        for remote in remotes.lines() {
+        for remote in remotes.lines().filter(|remote| is_valid_ref_name_part(remote)) {
             let head = Command::new("git").current_dir(&self.path).env("WF_HOOK_OFF", "false").env_remove("GIT_CONFIG")
                 .args(without_hooks(no_hooks, &["symbolic-ref", "-q", &format!("refs/remotes/{remote}/HEAD")]))
                 .output().map_err(|_| WorktreeErr::GitError)?;
@@ -1209,6 +1209,12 @@ fn clone_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 fn is_clone_unsupported(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV))
+}
+
+fn is_valid_ref_name_part(part: &str) -> bool {
+    part.split('/').all(|component| !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock"))
+        && !part.contains("..") && !part.contains("@{")
+        && !part.chars().any(|c| c.is_ascii_control() || " ~^:?*[\\".contains(c))
 }
 
 fn without_hooks<'a>(no_hooks: &'a [OsString], args: &[&'a str]) -> Vec<&'a OsStr> {
