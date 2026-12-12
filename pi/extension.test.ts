@@ -156,6 +156,16 @@ test("close with force needs the user to approve", async () => {
   expect(headless.wfCalls().map((call) => call.args[0])).toEqual(["open"]);
 });
 
+test("close with force of a worktree that this session created needs no approval", async () => {
+  const f = fixture({ isApproved: false });
+  f.responses.set("new", ok("/w/r.worktrees/x\n"));
+  f.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
+  await f.run({ action: "new", name: "x" });
+  await f.run({ action: "close", name: "x", force: true });
+  expect(f.confirmations).toEqual([]);
+  expect(f.wfCalls().at(-1)?.args).toEqual(["close", "--force", "--", "x"]);
+});
+
 test("a failing wf throws its stderr, and warnings on success reach the result", async () => {
   const f = fixture();
   f.responses.set("open", { ...ok(), code: 1, stderr: "wf: no worktree matches y\n" });

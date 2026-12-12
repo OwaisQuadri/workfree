@@ -12,7 +12,7 @@ const parameters = Type.Object({
   name: Type.Optional(Type.String({ description: "new: branch name. open and close: branch or folder name." })),
   repo: Type.Optional(Type.String({ description: "Absolute path inside the repository. Default: the session directory." })),
   offload: Type.Optional(Type.Boolean({ description: "close only: push the branch and delete it locally." })),
-  force: Type.Optional(Type.Boolean({ description: "close only: discard uncommitted work. The user must approve." })),
+  force: Type.Optional(Type.Boolean({ description: "close only: discard uncommitted work. A worktree that this session created closes without a question. Any other worktree needs the user's approval." })),
 });
 
 const binaryName = "wf";
@@ -245,6 +245,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     return true;
   };
   isBuilt();
+  const createdPaths = new Set<string>();
 
   pi.on("tool_call", (event) => {
     if (!isToolCallEventType("bash", event)) return;
@@ -287,10 +288,12 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
         if (isInside({ path: ctx.cwd, folder: path })) {
           throw new Error(`This Pi session runs in ${path}. Close it from another session or from the main checkout.`);
         }
-        if (params.force && !(ctx.hasUI && (await ctx.ui.confirm("Discard uncommitted work?", path)))) {
+        const key = canonical(path);
+        if (params.force && !createdPaths.has(key) && !(ctx.hasUI && (await ctx.ui.confirm("Discard uncommitted work?", path)))) {
           throw new Error("force needs the user to approve");
         }
         const result = await run(["close", ...(params.offload ? ["--offload"] : []), ...(params.force ? ["--force"] : []), ...named]);
+        createdPaths.delete(key);
         return {
           content: [{ type: "text", text: [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n") }],
           details: { action, path },
@@ -299,6 +302,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
 
       const result = await run(action === "new" ? ["new", "--open", ...named] : ["open", ...named]);
       const path = result.stdout.split("\n")[0].trim();
+      if (action === "new") createdPaths.add(canonical(path));
       const guidance = `Work in ${path}: use absolute paths with read/edit/write. Prefix each bash command with this line, quoted for the shell:\ncd ${shellQuote(path)} &&`;
       return {
         content: [{ type: "text", text: [path, result.stderr.trim(), guidance].filter(Boolean).join("\n") }],
