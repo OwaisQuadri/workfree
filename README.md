@@ -1,7 +1,5 @@
 # workfree
 
-[![Check](https://github.com/OwaisQuadri/workfree/actions/workflows/check.yml/badge.svg)](https://github.com/OwaisQuadri/workfree/actions/workflows/check.yml)
-
 `wf` keeps git worktrees from filling your disk, for you and for your agents.
 
 A new worktree is a copy-on-write clone of your checkout, so it uses almost no disk until files change. In a test repository, `wf new` copied a 464 MB `target/` in 0.4 seconds, and the copy used 4 kB of new disk. The clone also has your uncommitted changes and your built `target/` or `node_modules/`, so builds start warm.
