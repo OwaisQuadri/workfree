@@ -17,10 +17,7 @@ BIN="wf"
 say() { printf '\033[1m==>\033[0m %s\n' "$1"; }
 die() { printf '\033[31merror:\033[0m %s\n' "$1" >&2; exit 1; }
 
-case "$(uname -s)" in
-    Linux|Darwin) ;;
-    *) die "unsupported OS: $(uname -s) (workfree supports Linux and macOS)" ;;
-esac
+[ "$(uname -s)" = Darwin ] || die "unsupported OS: $(uname -s). wf runs only on macOS, because it uses APFS clones."
 
 # 1. Make sure cargo is available, offer rustup if not.
 if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
