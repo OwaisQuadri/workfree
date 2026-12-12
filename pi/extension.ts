@@ -17,19 +17,23 @@ const parameters = Type.Object({
 
 const binaryName = "wf";
 const worktreeActions = new Set(["new", "open", "close"]);
-const reservedWords = new Set(["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until"]);
+const reservedWords = new Set(["{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "coproc"]);
 const commandWrappers = new Map<string, string[]>([
   ["builtin", []],
   ["command", []],
   ["env", ["-u", "-C", "-S"]],
   ["exec", ["-a"]],
+  ["function", []],
   ["nice", ["-n"]],
   ["noglob", []],
   ["nohup", []],
+  ["repeat", []],
   ["sudo", ["-u", "-g", "-C", "-D", "-h", "-p", "-U"]],
   ["time", []],
   ["timeout", ["-s", "-k"]],
 ]);
+const wrappersWithOperand = new Set(["function", "repeat", "timeout"]);
+const maxNesting = 200;
 
 type Heredoc = { delimiter: string; isTabStripped: boolean };
 
@@ -61,7 +65,7 @@ function programWords(words: string[]): string[] {
       while (index < words.length && (words[index].startsWith("-") || isAssignment(words[index]))) {
         index += valueOptions.includes(words[index]) ? 2 : 1;
       }
-      if (wrapper === "timeout") index++;
+      if (wrappersWithOperand.has(wrapper)) index++;
     } else {
       break;
     }
@@ -69,9 +73,14 @@ function programWords(words: string[]): string[] {
   return words.slice(index);
 }
 
-function simpleCommands(script: string): string[][] {
+function simpleCommands(script: string): string[][] | undefined {
   const commands: string[][] = [];
-  const scan = (start: number, closer: string): number => {
+  let isTooDeep = false;
+  const scan = (start: number, closer: string, nesting: number): number => {
+    if (nesting > maxNesting) {
+      isTooDeep = true;
+      return script.length;
+    }
     let words: string[] = [];
     let word: string | undefined;
     let heredocs: Heredoc[] = [];
@@ -89,7 +98,13 @@ function simpleCommands(script: string): string[][] {
     for (; index < script.length; index++) {
       const char = script[index];
       if (char === closer && depth === 0) break;
-      if (char === "'") {
+      if (char === "$" && script[index + 1] === "'") {
+        word ??= "";
+        for (index += 2; index < script.length && script[index] !== "'"; index++) {
+          if (script[index] === "\\") index++;
+          word += script[index] ?? "";
+        }
+      } else if (char === "'") {
         const close = script.indexOf("'", index + 1);
         const end = close === -1 ? script.length : close;
         word = (word ?? "") + script.slice(index + 1, end);
@@ -98,9 +113,9 @@ function simpleCommands(script: string): string[][] {
         word ??= "";
         for (index++; index < script.length && script[index] !== '"'; index++) {
           if (script.startsWith("$(", index)) {
-            index = scan(index + 2, ")");
+            index = scan(index + 2, ")", nesting + 1);
           } else if (script[index] === "`") {
-            index = scan(index + 1, "`");
+            index = scan(index + 1, "`", nesting + 1);
           } else {
             if (script[index] === "\\") index++;
             word += script[index] ?? "";
@@ -111,10 +126,25 @@ function simpleCommands(script: string): string[][] {
         if (index < script.length && script[index] !== "\n") word = (word ?? "") + script[index];
       } else if (char === "$" && script[index + 1] === "(") {
         word ??= "";
-        index = scan(index + 2, ")");
+        index = scan(index + 2, ")", nesting + 1);
       } else if (char === "`") {
         word ??= "";
-        index = scan(index + 1, "`");
+        index = scan(index + 1, "`", nesting + 1);
+      } else if (script.startsWith("((", index) && word === undefined && words.every((each) => reservedWords.has(each))) {
+        let parens = 2;
+        for (index += 2; index < script.length && parens > 0; index++) {
+          if (script.startsWith("$(", index)) {
+            index = scan(index + 2, ")", nesting + 1);
+          } else if (script[index] === "`") {
+            index = scan(index + 1, "`", nesting + 1);
+          } else if (script[index] === "(") {
+            parens++;
+          } else if (script[index] === ")") {
+            parens--;
+          }
+        }
+        index--;
+        endCommand();
       } else if (char === "#" && word === undefined) {
         const newline = script.indexOf("\n", index);
         index = (newline === -1 ? script.length : newline) - 1;
@@ -165,8 +195,8 @@ function simpleCommands(script: string): string[][] {
     endCommand();
     return index;
   };
-  scan(0, "");
-  return commands.map(programWords);
+  scan(0, "", 0);
+  return isTooDeep ? undefined : commands.map(programWords);
 }
 
 function isWorktreeCall([program, ...args]: string[]): boolean {
@@ -207,6 +237,9 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
   pi.on("tool_call", (event) => {
     if (!isToolCallEventType("bash", event)) return;
     const commands = simpleCommands(event.input.command);
+    if (commands === undefined) {
+      return { block: true, reason: "This command nests too deeply for the wf check. Split it into simpler commands." };
+    }
     if (commands.some(isWorktreeCall)) {
       return { block: true, reason: `Use the ${toolName} tool for wf new, wf open and wf close. Run wf list and wf status in bash.` };
     }

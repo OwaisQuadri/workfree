@@ -214,6 +214,12 @@ test("bash calls of wf new, open and close are blocked in any simple command and
     "builtin wf close x",
     "echo a#b; wf close x",
     "cat <<EOF\nbody\nEOF\nwf close x",
+    "echo $'it\\'s'; wf open nosuch; echo after-ansi",
+    "(( n = 1 << 4 )); echo $n\nwf close x",
+    "function f { wf close x; }",
+    "function f() { wf close x; }",
+    "coproc wf close x",
+    "repeat 3 wf close x",
   ]) {
     expect({ command, block: decide("bash", command).result }).toMatchObject({ command, block: { block: true } });
   }
@@ -236,10 +242,17 @@ test("bash commands that only mention wf new, open or close, and wf list and wf 
     "cat <<-\\END <<\"EOF\"\n\twf open x\n\tEND\nwf new\nEOF",
     "cat <<<'wf close x'",
     "ls # cleanup; wf close x",
+    "git commit -m $'Don\\'t lose work\nwf close now checkpoints'",
   ]) {
     expect({ command, block: decide("bash", command).result }).toEqual({ command, block: undefined });
   }
   expect(decide("read", "wf close x").result).toBeUndefined();
+});
+
+test("a bash command that nests too deeply is blocked instead of overflowing the stack", () => {
+  const decide = bashHook();
+  const command = `${"echo $(".repeat(30_000)}wf list${")".repeat(30_000)}`;
+  expect(decide("bash", command).result).toMatchObject({ block: true, reason: expect.stringContaining("nests too deeply") });
 });
 
 test("every bash command gets the package's release folder first on PATH after zsh reads .zshenv", () => {
