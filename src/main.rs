@@ -136,9 +136,15 @@ fn status(is_all: bool) -> Result<(), WorktreeErr> {
             seen.extend(wts.iter().map(|wt| wt.path.clone()));
             repos.push((repo, wts));
         }
-        for candidate in candidates {
-            if seen.contains(&candidate) || !candidate.is_dir() { continue }
-            let Ok(wts) = Worktree::list(Some(&candidate)) else { continue };
+        let mut queued: HashSet<PathBuf> = HashSet::new();
+        candidates.retain(|candidate| !seen.contains(candidate) && candidate.is_dir() && queued.insert(candidate.clone()));
+        let listed: Vec<Result<Vec<Worktree>, WorktreeErr>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = candidates.iter().map(|candidate| scope.spawn(move || Worktree::list(Some(candidate)))).collect();
+            handles.into_iter().map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        });
+        for (candidate, wts) in candidates.into_iter().zip(listed) {
+            if seen.contains(&candidate) { continue }
+            let Ok(wts) = wts else { continue };
             seen.insert(candidate);
             seen.extend(wts.iter().map(|wt| wt.path.clone()));
             let Some(repo) = main_checkout(&wts) else { continue };
