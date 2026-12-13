@@ -382,6 +382,15 @@ test("subagent tasks with worktree: true each get their own checkout, and a task
   });
 });
 
+test("subagent tasks with worktree: true where every task has its own cwd pass unchanged", async () => {
+  const { f, call } = subagentHook();
+  const original = { tasks: [{ agent: "a", task: "t", cwd: "/x" }, { agent: "b", task: "t", cwd: "/y" }], worktree: true };
+  const { result, input } = await call(structuredClone(original));
+  expect(result).toBeUndefined();
+  expect(input).toEqual(original);
+  expect(f.calls).toEqual([]);
+});
+
 test("subagent calls without worktree: true, chain launches, base refs and machine placements pass unchanged", async () => {
   const { f, call } = subagentHook();
   const chainLaunch = { task: "x", worktree: true, options: { chain: [{ agent: "worker" }, { agent: "reviewer" }] } };
@@ -400,7 +409,7 @@ test("a subagent call with worktree: true is blocked with the wf error and the m
   const { result, input } = await call({ agent: "worker", task: "t", worktree: true });
   expect(result).toEqual({
     block: true,
-    reason: "wf could not create a checkout for this subagent: wf: this folder is not in a git repository. Create one with the wf tool, action new, then pass its path as cwd and omit worktree.",
+    reason: "wf could not create a checkout for this subagent: wf: this folder is not in a git repository. Create one with the wf tool, action new, then pass its path as cwd and set worktree to false.",
   });
   expect(input.worktree).toBe(true);
 });
@@ -417,7 +426,7 @@ test("subagent tasks with worktree: true are blocked, unchanged, with the checko
   const { result, input } = await call({ tasks, worktree: true });
   expect(result).toEqual({
     block: true,
-    reason: "wf could not create a checkout for this subagent: wf: disk full. Already created: /w/r.worktrees/first. Create one with the wf tool, action new, then pass its path as cwd and omit worktree.",
+    reason: "wf could not create a checkout for this subagent: wf: disk full. Already created: /w/r.worktrees/first. Create one with the wf tool, action new, then pass its path as cwd and set worktree to false.",
   });
   expect(input).toEqual({ tasks: [{ agent: "worker", task: "a" }, { agent: "worker", task: "b" }], worktree: true });
 });

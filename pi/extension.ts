@@ -289,6 +289,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
       if (options?.chain !== undefined || options?.baseRef !== undefined || options?.machine !== undefined) return;
       const repo = resolve(ctx.cwd, input.cwd ?? "");
       const targets = Array.isArray(input.tasks) ? input.tasks.filter((task) => task.cwd === undefined) : [input];
+      if (targets.length === 0) return;
       return (async () => {
         const prefix = await pi.exec("git", ["rev-parse", "--show-prefix"], { cwd: repo, signal: ctx.signal });
         const subfolder = prefix.code === 0 ? prefix.stdout.trim().replace(/\/+$/, "") : "";
@@ -299,7 +300,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
           const created = paths.length > 0 ? ` Already created: ${paths.join(", ")}.` : "";
           return {
             block: true,
-            reason: `wf could not create a checkout for this subagent: ${error instanceof Error ? error.message : String(error)}.${created} Create one with the ${toolName} tool, action new, then pass its path as cwd and omit worktree.`,
+            reason: `wf could not create a checkout for this subagent: ${error instanceof Error ? error.message : String(error)}.${created} Create one with the ${toolName} tool, action new, then pass its path as cwd and set worktree to false.`,
           };
         }
         targets.forEach((target, index) => { target.cwd = join(paths[index], subfolder); });
