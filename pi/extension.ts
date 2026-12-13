@@ -39,7 +39,7 @@ const maxNesting = 200;
 const subagentToolName = "subagent";
 
 type SubagentTask = { agent?: string; label?: string; cwd?: string };
-type SubagentInput = SubagentTask & { worktree?: boolean; tasks?: SubagentTask[]; workflow?: unknown; chain?: unknown; action?: unknown; options?: { machine?: unknown } };
+type SubagentInput = SubagentTask & { worktree?: boolean; tasks?: SubagentTask[]; workflow?: unknown; chain?: unknown; action?: unknown; options?: { machine?: unknown; baseRef?: unknown; chain?: unknown } };
 
 type Heredoc = { delimiter: string; isTabStripped: boolean };
 
@@ -284,7 +284,9 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
   pi.on("tool_call", (event, ctx) => {
     if (isToolCallEventType<typeof subagentToolName, SubagentInput>(subagentToolName, event)) {
       const input = event.input;
-      if (input.worktree !== true || input.workflow !== undefined || input.chain !== undefined || input.action !== undefined || input.options?.machine !== undefined) return;
+      const options = input.options;
+      if (input.worktree !== true || input.workflow !== undefined || input.chain !== undefined || input.action !== undefined) return;
+      if (options?.chain !== undefined || options?.baseRef !== undefined || options?.machine !== undefined) return;
       const repo = resolve(ctx.cwd, input.cwd ?? "");
       const targets = Array.isArray(input.tasks) ? input.tasks.filter((task) => task.cwd === undefined) : [input];
       return (async () => {
@@ -301,7 +303,8 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
           };
         }
         targets.forEach((target, index) => { target.cwd = join(paths[index], subfolder); });
-        delete input.worktree;
+        // false, not deleted: pi-subagents fills a missing worktree from its config default.
+        input.worktree = false;
       })();
     }
     if (!isToolCallEventType("bash", event)) return;

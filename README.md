@@ -65,7 +65,7 @@ For all options, run `wf --help` or `wf <command> --help`.
 
 ## Pi package
 
-This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf` tool and a skill for work in worktrees. A single `subagent` run or a `tasks` call with `worktree: true` runs in a new wf checkout instead of a plain git worktree. Workflow and `chain` launches keep the git worktrees of pi-subagents.
+This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf` tool and a skill for work in worktrees. A single `subagent` run or a `tasks` call with `worktree: true` runs in a new wf checkout instead of a plain git worktree. The wf checkout copies your uncommitted work; the git worktree of pi-subagents starts from a clean checkout. `options.chain` launches, the `subagent_workflow` tool and calls with `options.baseRef` or `options.machine` keep the behavior of pi-subagents.
 
 ```zsh
 pi install git:github.com/OwaisQuadri/workfree

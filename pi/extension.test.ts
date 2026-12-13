@@ -325,7 +325,7 @@ function subagentHook(f = fixture({ respond: checkoutResponse() })) {
   return { f, call };
 }
 
-test("a subagent call with worktree: true runs in a new wf checkout named after its label instead", async () => {
+test("a subagent call with worktree: true runs in a new wf checkout named after its label instead, with worktree set to false", async () => {
   const { f, call } = subagentHook();
   const { result, input } = await call({ agent: "worker", task: "t", label: "Fix login bug!", worktree: true });
   expect(result).toBeUndefined();
@@ -333,7 +333,7 @@ test("a subagent call with worktree: true runs in a new wf checkout named after 
   expect(created.cwd).toBe("/repo/src");
   expect(created.args.slice(0, 3)).toEqual(["new", "--open", "--"]);
   expect(created.args[3]).toMatch(/^fix-login-bug-[0-9a-f]{6}$/);
-  expect(input).toEqual({ agent: "worker", task: "t", label: "Fix login bug!", cwd: `/w/r.worktrees/${created.args[3]}` });
+  expect(input).toEqual({ agent: "worker", task: "t", label: "Fix login bug!", cwd: `/w/r.worktrees/${created.args[3]}`, worktree: false });
 });
 
 test("a subagent call with worktree: true and a cwd makes the checkout from the repository of that cwd", async () => {
@@ -378,13 +378,16 @@ test("subagent tasks with worktree: true each get their own checkout, and a task
       { agent: "worker", task: "b", cwd: `/w/r.worktrees/${names[1]}` },
       { agent: "worker", task: "c", cwd: "/mine" },
     ],
+    worktree: false,
   });
 });
 
-test("subagent calls without worktree: true, workflow launches and machine placements pass unchanged", async () => {
+test("subagent calls without worktree: true, chain launches, base refs and machine placements pass unchanged", async () => {
   const { f, call } = subagentHook();
+  const chainLaunch = { task: "x", worktree: true, options: { chain: [{ agent: "worker" }, { agent: "reviewer" }] } };
+  const baseRef = { agent: "worker", task: "t", worktree: true, options: { baseRef: "main" } };
   const machinePlacement = { agent: "worker", task: "t", worktree: true, options: { machine: "build-box" } };
-  for (const original of [{ agent: "worker", task: "t" }, { agent: "worker", task: "t", worktree: false }, { workflow: true, worktree: true }, machinePlacement]) {
+  for (const original of [{ agent: "worker", task: "t" }, { agent: "worker", task: "t", worktree: false }, chainLaunch, baseRef, machinePlacement]) {
     const { result, input } = await call({ ...original });
     expect(result).toBeUndefined();
     expect(input).toEqual(original);

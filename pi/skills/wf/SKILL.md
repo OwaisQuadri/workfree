@@ -24,9 +24,10 @@ Pi does not change directory. Use the absolute path that the wf tool returns:
 To run a whole session in that checkout, the user starts Pi in it.
 
 ## Subagents
-A single `subagent` run or a `tasks` call with `worktree: true` runs in a wf checkout. Before the call runs, the extension removes `worktree`, makes a checkout with a branch named after the `label` (or the agent name) plus a short random suffix, and sets the call's `cwd` to the matching folder of that checkout. A call from `packages/foo` of the repository runs in `packages/foo` of the checkout.
+A single `subagent` run or a `tasks` call with `worktree: true` runs in a wf checkout. Before the call runs, the extension sets `worktree` to `false`, makes a checkout with a branch named after the `label` (or the agent name) plus a short random suffix, and sets the call's `cwd` to the matching folder of that checkout. A call from `packages/foo` of the repository runs in `packages/foo` of the checkout.
 - Single runs and each item of `tasks` get their own checkout, from the repository of the call's `cwd` or the session directory. A task item that has its own `cwd` keeps it.
-- Workflow and `chain` launches keep the git worktrees of pi-subagents. A call with `options.machine` also passes unchanged, and pi-subagents refuses `worktree` with it.
+- The checkout copies the uncommitted work of the repository. The git worktree of pi-subagents starts from a clean checkout.
+- `options.chain` launches and the `subagent_workflow` tool keep the git worktrees of pi-subagents. A call with `options.baseRef` or `options.machine` also keeps the behavior of pi-subagents, and pi-subagents refuses `worktree` with `options.machine`.
 - The checkout stays until you close it with `close` or wf closes it when idle. There is no automatic diff handoff: the child commits on its branch.
 - If wf cannot make the checkout, the call is blocked. Create one with action `new`, then pass its path as `cwd` and omit `worktree`.
 
