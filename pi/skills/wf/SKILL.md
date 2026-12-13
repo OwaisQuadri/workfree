@@ -23,6 +23,13 @@ Pi does not change directory. Use the absolute path that the wf tool returns:
 - bash: prefix each command with the exact `cd … &&` line that the tool returns. The tool quotes the path for the shell.
 To run a whole session in that checkout, the user starts Pi in it.
 
+## Subagents
+A `subagent` call with `worktree: true` runs in a wf checkout. Before the call runs, the extension removes `worktree`, makes a checkout with a branch named after the `label` (or the agent name) plus a short random suffix, and sets the call's `cwd` to it.
+- Single runs and each item of `tasks` get their own checkout, from the repository of the call's `cwd` or the session directory. A task item that has its own `cwd` keeps it.
+- Workflow and `chain` launches keep the managed git worktrees of pi-subagents.
+- The checkout stays until you close it with `close` or wf closes it when idle. There is no automatic diff handoff: the child commits on its branch.
+- If wf cannot make the checkout, the call is blocked. Create one with action `new`, then pass its path as `cwd` and omit `worktree`.
+
 ## Close
 - Action `close`, with `name`. wf commits uncommitted work as a checkpoint commit, then removes the checkout.
 - `offload: true` also pushes the branch to its remote, so the work becomes visible there. Then it deletes the local branch.

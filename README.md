@@ -65,7 +65,7 @@ For all options, run `wf --help` or `wf <command> --help`.
 
 ## Pi package
 
-This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf` tool and a skill for work in worktrees.
+This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf` tool and a skill for work in worktrees. A `subagent` call with `worktree: true` runs in a new wf checkout instead of a plain git worktree.
 
 ```zsh
 pi install git:github.com/OwaisQuadri/workfree
