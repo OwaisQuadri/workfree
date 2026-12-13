@@ -2626,6 +2626,31 @@ mod tests {
     }
 
     #[test]
+    fn close_refuses_nested_unpushed_branch_although_remote_tracking_refs_hold_head() -> TestResult {
+        let (repo, wt, nested) = nested_repository_with_remote("close-nested-unpushed-branch")?;
+        git(&nested, &["checkout", "-q", "-b", "wip"])?;
+        git(&nested, &["commit", "-q", "--allow-empty", "-m", "wip"])?;
+        git(&nested, &["checkout", "-q", "-"])?;
+        let wip = git(&nested, &["rev-parse", "wip"])?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NoMatchingRepository { matching, .. }) if matching == repo.join(".build/checkouts/pkg")));
+        assert!(wt.exists());
+        assert_eq!(git(&nested, &["rev-parse", "wip"])?, wip);
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn close_refuses_nested_stash_although_remote_tracking_refs_hold_head() -> TestResult {
+        let (repo, wt, nested) = nested_repository_with_remote("close-nested-remote-held-stash")?;
+        std::fs::write(nested.join("n"), "edited")?;
+        git(&nested, &["stash", "-q"])?;
+        let stash = git(&nested, &["rev-parse", "refs/stash"])?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NoMatchingRepository { matching, .. }) if matching == repo.join(".build/checkouts/pkg")));
+        assert!(wt.exists());
+        assert_eq!(git(&nested, &["rev-parse", "refs/stash"])?, stash);
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
     fn close_refuses_nested_changes_although_remote_tracking_refs_hold_its_commits() -> TestResult {
         let (repo, wt, nested) = nested_repository_with_remote("close-nested-remote-held-changes")?;
         std::fs::write(nested.join("n"), "edited")?;
