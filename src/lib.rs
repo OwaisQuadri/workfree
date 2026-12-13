@@ -2606,6 +2606,16 @@ mod tests {
     }
 
     #[test]
+    fn close_removes_nested_repository_its_remote_tracking_refs_hold_despite_unpushed_tag() -> TestResult {
+        let (repo, wt, nested) = nested_repository_with_remote("close-nested-remote-held-tag")?;
+        let off_branch = git(&nested, &["-c", "user.name=a", "-c", "user.email=a@b", "commit-tree", "HEAD^{tree}", "-m", "off-branch"])?;
+        git(&nested, &["tag", "v1", String::from_utf8(off_branch)?.trim_end()])?;
+        assert_eq!(close(&repo, &wt, false)?, None);
+        assert!(!wt.exists());
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
     fn close_refuses_nested_commit_no_remote_tracking_ref_holds() -> TestResult {
         let (repo, wt, nested) = nested_repository_with_remote("close-nested-unpushed")?;
         git(&nested, &["commit", "-q", "--allow-empty", "-m", "unpushed"])?;
