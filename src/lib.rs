@@ -2639,6 +2639,18 @@ mod tests {
     }
 
     #[test]
+    fn close_refuses_nested_detached_unpushed_head_although_remote_tracking_refs_hold_its_parent() -> TestResult {
+        let (repo, wt, nested) = nested_repository_with_remote("close-nested-detached-unpushed")?;
+        git(&nested, &["checkout", "-q", "--detach"])?;
+        git(&nested, &["commit", "-q", "--allow-empty", "-m", "detached-unpushed"])?;
+        let head = git(&nested, &["rev-parse", "HEAD"])?;
+        assert!(matches!(close(&repo, &wt, false), Err(WorktreeErr::NoMatchingRepository { matching, .. }) if matching == repo.join(".build/checkouts/pkg")));
+        assert!(wt.exists());
+        assert_eq!(git(&nested, &["rev-parse", "HEAD"])?, head);
+        Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
     fn close_refuses_nested_stash_although_remote_tracking_refs_hold_head() -> TestResult {
         let (repo, wt, nested) = nested_repository_with_remote("close-nested-remote-held-stash")?;
         std::fs::write(nested.join("n"), "edited")?;
