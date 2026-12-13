@@ -39,7 +39,7 @@ function ok(stdout = "", stderr = ""): ExecResult {
   return { stdout, stderr, code: 0, killed: false, truncated: false };
 }
 
-function fixture({ packageRoot = builtPackage, isApproved = true, hasUI = true }: { packageRoot?: string; isApproved?: boolean; hasUI?: boolean } = {}) {
+function fixture({ packageRoot = builtPackage, isApproved = true, hasUI = true, respond }: { packageRoot?: string; isApproved?: boolean; hasUI?: boolean; respond?: (args: string[]) => ExecResult } = {}) {
   const tools: ToolDefinition[] = [];
   const handlers = new Map<string, Handler>();
   const calls: Call[] = [];
@@ -51,7 +51,7 @@ function fixture({ packageRoot = builtPackage, isApproved = true, hasUI = true }
     on(name: string, handler: Handler) { handlers.set(name, handler); },
     async exec(command: string, args: string[], options?: { cwd?: string }) {
       calls.push({ command, args, cwd: options?.cwd });
-      return responses.get([command, ...args].join(" ")) ?? responses.get(args[0]) ?? responses.get(command) ?? ok();
+      return respond?.(args) ?? responses.get([command, ...args].join(" ")) ?? responses.get(args[0]) ?? responses.get(command) ?? ok();
     },
   };
   registerWorkfree(pi as unknown as ExtensionAPI, { packageRoot });
@@ -310,6 +310,72 @@ test("only bash commands that run wf through PATH get the PATH line", () => {
   for (const command of ["wf list", "cd x && wf status", "env A=1 wf list"]) {
     expect(decide("bash", command).command).toBe(`PATH='${releaseDirectory}':"$PATH"\n${command}`);
   }
+});
+
+function subagentHook(f = fixture({ respond: (args) => ok(`/w/r.worktrees/${args.at(-1)}\n`) })) {
+  const hook = f.handlers.get("tool_call");
+  const call = async (input: Record<string, unknown>, cwd = "/repo/src") => ({
+    result: await hook?.({ type: "tool_call", toolName: "subagent", toolCallId: "c", input }, { cwd }),
+    input,
+  });
+  return { f, call };
+}
+
+test("a subagent call with worktree: true runs in a new wf checkout named after its label instead", async () => {
+  const { f, call } = subagentHook();
+  const { result, input } = await call({ agent: "worker", task: "t", label: "Fix login bug!", worktree: true });
+  expect(result).toBeUndefined();
+  const [created] = f.wfCalls();
+  expect(created.cwd).toBe("/repo/src");
+  expect(created.args.slice(0, 3)).toEqual(["new", "--open", "--"]);
+  expect(created.args[3]).toMatch(/^fix-login-bug-[0-9a-f]{6}$/);
+  expect(input).toEqual({ agent: "worker", task: "t", label: "Fix login bug!", cwd: `/w/r.worktrees/${created.args[3]}` });
+});
+
+test("a subagent call with worktree: true and a cwd makes the checkout from the repository of that cwd", async () => {
+  const { f, call } = subagentHook();
+  const { input } = await call({ agent: "worker", task: "t", cwd: "../other", worktree: true });
+  const [created] = f.wfCalls();
+  expect(created.cwd).toBe("/repo/other");
+  expect(created.args[3]).toMatch(/^worker-[0-9a-f]{6}$/);
+  expect(input.cwd).toBe(`/w/r.worktrees/${created.args[3]}`);
+});
+
+test("subagent tasks with worktree: true each get their own checkout, and a task with its own cwd keeps it", async () => {
+  const { f, call } = subagentHook();
+  const tasks = [{ agent: "worker", task: "a" }, { agent: "worker", task: "b" }, { agent: "worker", task: "c", cwd: "/mine" }];
+  const { result, input } = await call({ tasks, worktree: true });
+  expect(result).toBeUndefined();
+  const names = f.wfCalls().map((created) => created.args[3]);
+  expect(names).toHaveLength(2);
+  expect(new Set(names).size).toBe(2);
+  expect(input).toEqual({
+    tasks: [
+      { agent: "worker", task: "a", cwd: `/w/r.worktrees/${names[0]}` },
+      { agent: "worker", task: "b", cwd: `/w/r.worktrees/${names[1]}` },
+      { agent: "worker", task: "c", cwd: "/mine" },
+    ],
+  });
+});
+
+test("subagent calls without worktree: true, and workflow launches, pass unchanged", async () => {
+  const { f, call } = subagentHook();
+  for (const original of [{ agent: "worker", task: "t" }, { agent: "worker", task: "t", worktree: false }, { workflow: true, worktree: true }]) {
+    const { result, input } = await call({ ...original });
+    expect(result).toBeUndefined();
+    expect(input).toEqual(original);
+  }
+  expect(f.calls).toEqual([]);
+});
+
+test("a subagent call with worktree: true is blocked with the wf error and the manual route when the checkout fails", async () => {
+  const { call } = subagentHook(fixture({ respond: () => ({ ...ok(), code: 1, stderr: "wf: this folder is not in a git repository\n" }) }));
+  const { result, input } = await call({ agent: "worker", task: "t", worktree: true });
+  expect(result).toEqual({
+    block: true,
+    reason: "wf could not create a checkout for this subagent: wf: this folder is not in a git repository. Create one with the wf tool, action new, then pass its path as cwd and omit worktree.",
+  });
+  expect(input.worktree).toBe(true);
 });
 
 test("the tool runs the package's target/release/wf, puts its folder first on PATH, and fails without it", async () => {

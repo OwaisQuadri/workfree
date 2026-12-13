@@ -1,7 +1,8 @@
 import { StringEnum } from "@earendil-works/pi-ai";
-import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isToolCallEventType, type ExecResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 
@@ -35,6 +36,10 @@ const commandWrappers = new Map<string, string[]>([
 ]);
 const wrappersWithOperand = new Set(["function", "repeat", "timeout"]);
 const maxNesting = 200;
+const subagentToolName = "subagent";
+
+type SubagentTask = { agent?: string; label?: string; cwd?: string };
+type SubagentInput = SubagentTask & { worktree?: boolean; tasks?: SubagentTask[]; workflow?: unknown; chain?: unknown; action?: unknown };
 
 type Heredoc = { delimiter: string; isTabStripped: boolean };
 
@@ -239,6 +244,15 @@ export function buildCommand(packageRoot: string): string {
   return `cd ${shellQuote(packageRoot)} && cargo build --release --locked`;
 }
 
+function subagentBranchName({ agent, label }: SubagentTask): string {
+  const slug = (label ?? agent ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40).replace(/^-+|-+$/g, "");
+  return `${slug || subagentToolName}-${randomBytes(3).toString("hex")}`;
+}
+
+function checkoutOf(result: ExecResult): { path: string; stderr: string } {
+  return { path: result.stdout.split("\n")[0].trim(), stderr: result.stderr.trim() };
+}
+
 export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoot: string }) {
   const releaseDirectory = join(packageRoot, "target", "release");
   const bin = join(releaseDirectory, binaryName);
@@ -251,8 +265,43 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
   };
   isBuilt();
   const createdPaths = new Map<string, string>();
+  const runWf = async ({ args, cwd, signal }: { args: string[]; cwd: string; signal?: AbortSignal }) => {
+    if (!isBuilt()) {
+      throw new Error(`wf is not built. Run this, then try again:\n${buildCommand(packageRoot)}`);
+    }
+    const result = await pi.exec(bin, args, { cwd, signal });
+    if (result.code !== 0) throw new Error(result.stderr.trim() || `wf exited with code ${result.code}`);
+    return result;
+  };
+  const createWorktree = async ({ name, cwd, signal }: { name?: string; cwd: string; signal?: AbortSignal }) => {
+    const checkout = checkoutOf(await runWf({ args: ["new", "--open", ...(name ? ["--", name] : [])], cwd, signal }));
+    const key = canonical(checkout.path);
+    const id = identity(key);
+    if (id !== undefined) createdPaths.set(key, id);
+    return checkout;
+  };
 
-  pi.on("tool_call", (event) => {
+  pi.on("tool_call", (event, ctx) => {
+    if (isToolCallEventType<typeof subagentToolName, SubagentInput>(subagentToolName, event)) {
+      const input = event.input;
+      if (input.worktree !== true || input.workflow !== undefined || input.chain !== undefined || input.action !== undefined) return;
+      const repo = resolve(ctx.cwd, input.cwd ?? "");
+      const targets = Array.isArray(input.tasks) ? input.tasks.filter((task) => task.cwd === undefined) : [input];
+      return (async () => {
+        const paths: string[] = [];
+        try {
+          for (const target of targets) paths.push((await createWorktree({ name: subagentBranchName(target), cwd: repo, signal: ctx.signal })).path);
+        } catch (error) {
+          const created = paths.length > 0 ? ` Already created: ${paths.join(", ")}.` : "";
+          return {
+            block: true,
+            reason: `wf could not create a checkout for this subagent: ${error instanceof Error ? error.message : String(error)}.${created} Create one with the ${toolName} tool, action new, then pass its path as cwd and omit worktree.`,
+          };
+        }
+        targets.forEach((target, index) => { target.cwd = paths[index]; });
+        delete input.worktree;
+      })();
+    }
     if (!isToolCallEventType("bash", event)) return;
     const commands = simpleCommands(event.input.command);
     if (commands === undefined) {
@@ -278,14 +327,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
       if (action !== "close" && (params.offload || params.force)) throw new Error("offload and force apply only to close");
       if (action !== "new" && !name) throw new Error(`${action} needs a name`);
       const cwd = params.repo ?? ctx.cwd;
-      if (!isBuilt()) {
-        throw new Error(`wf is not built. Run this, then try again:\n${buildCommand(packageRoot)}`);
-      }
-      const run = async (args: string[]) => {
-        const result = await pi.exec(bin, args, { cwd, signal });
-        if (result.code !== 0) throw new Error(result.stderr.trim() || `wf exited with code ${result.code}`);
-        return result;
-      };
+      const run = (args: string[]) => runWf({ args, cwd, signal });
       const named = name ? ["--", name] : [];
 
       if (action === "close") {
@@ -307,16 +349,10 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
         };
       }
 
-      const result = await run(action === "new" ? ["new", "--open", ...named] : ["open", ...named]);
-      const path = result.stdout.split("\n")[0].trim();
-      if (action === "new") {
-        const key = canonical(path);
-        const id = identity(key);
-        if (id !== undefined) createdPaths.set(key, id);
-      }
+      const { path, stderr } = action === "new" ? await createWorktree({ name, cwd, signal }) : checkoutOf(await run(["open", ...named]));
       const guidance = `Work in ${path}: use absolute paths with read/edit/write. Prefix each bash command with this line, quoted for the shell:\ncd ${shellQuote(path)} &&`;
       return {
-        content: [{ type: "text", text: [path, result.stderr.trim(), guidance].filter(Boolean).join("\n") }],
+        content: [{ type: "text", text: [path, stderr, guidance].filter(Boolean).join("\n") }],
         details: { action, path },
       };
     },
