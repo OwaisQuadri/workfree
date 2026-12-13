@@ -39,7 +39,7 @@ const maxNesting = 200;
 const subagentToolName = "subagent";
 
 type SubagentTask = { agent?: string; label?: string; cwd?: string };
-type SubagentInput = SubagentTask & { worktree?: boolean; tasks?: SubagentTask[]; workflow?: unknown; chain?: unknown; action?: unknown };
+type SubagentInput = SubagentTask & { worktree?: boolean; tasks?: SubagentTask[]; workflow?: unknown; chain?: unknown; action?: unknown; options?: { machine?: unknown } };
 
 type Heredoc = { delimiter: string; isTabStripped: boolean };
 
@@ -284,10 +284,12 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
   pi.on("tool_call", (event, ctx) => {
     if (isToolCallEventType<typeof subagentToolName, SubagentInput>(subagentToolName, event)) {
       const input = event.input;
-      if (input.worktree !== true || input.workflow !== undefined || input.chain !== undefined || input.action !== undefined) return;
+      if (input.worktree !== true || input.workflow !== undefined || input.chain !== undefined || input.action !== undefined || input.options?.machine !== undefined) return;
       const repo = resolve(ctx.cwd, input.cwd ?? "");
       const targets = Array.isArray(input.tasks) ? input.tasks.filter((task) => task.cwd === undefined) : [input];
       return (async () => {
+        const prefix = await pi.exec("git", ["rev-parse", "--show-prefix"], { cwd: repo, signal: ctx.signal });
+        const subfolder = prefix.code === 0 ? prefix.stdout.trim().replace(/\/+$/, "") : "";
         const paths: string[] = [];
         try {
           for (const target of targets) paths.push((await createWorktree({ name: subagentBranchName(target), cwd: repo, signal: ctx.signal })).path);
@@ -298,7 +300,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
             reason: `wf could not create a checkout for this subagent: ${error instanceof Error ? error.message : String(error)}.${created} Create one with the ${toolName} tool, action new, then pass its path as cwd and omit worktree.`,
           };
         }
-        targets.forEach((target, index) => { target.cwd = paths[index]; });
+        targets.forEach((target, index) => { target.cwd = join(paths[index], subfolder); });
         delete input.worktree;
       })();
     }
