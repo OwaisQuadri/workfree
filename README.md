@@ -27,15 +27,17 @@ wf list
 wf close
 ```
 
-`wf list` shows what each worktree shares with the main checkout:
+`wf list` shows the disk each worktree uses and what copy-on-write saves:
 
 ```text
-2 worktrees · 929 MB allocated · 464 MB saved by copy-on-write
+1 worktree · 4.10 kB on disk · 464 MB saved by copy-on-write (100%)
 
-   BRANCH  PATH                       ALLOCATED  PRIVATE          SAVED
-*  main    ~/code/app                    465 MB   217 kB              —
- C feat    ~/code/app.worktrees/feat     464 MB  4.10 kB  464 MB (100%)
+   BRANCH  PATH                       ON DISK          SAVED
+*  main    ~/code/app                  465 MB              —
+ C feat    ~/code/app.worktrees/feat  4.10 kB  464 MB (100%)
 ```
+
+ON DISK counts blocks that a worktree shares with the main checkout once, on the main checkout, so the ON DISK of a worktree is what deleting it frees. Blocks that worktrees share only with each other count in no ON DISK, so the total is a lower bound; closing one of them moves those blocks into the other's ON DISK.
 
 `wf close` commits your changes as `wf: checkpoint` on the branch, removes the worktree and takes you back to the main checkout.
 

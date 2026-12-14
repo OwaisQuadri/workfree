@@ -1652,7 +1652,9 @@ impl CacheUpdate {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum FolderHistory {
+    Untrusted,
     Expired,
     Changed,
     Unchanged { checked_through: u64 },
@@ -1661,9 +1663,9 @@ pub enum FolderHistory {
 
 impl WorktreeStorageCacheEntry {
     pub fn revalidate(&mut self, path: &Path, history_wait: Duration) -> FolderHistory {
-        let Some(elapsed) = self.cached_at.elapsed().ok() else { return FolderHistory::Expired };
-        let Some(uuid) = volume_uuid(path) else { return FolderHistory::Expired };
-        if elapsed >= Duration::from_hours(24) || uuid != self.db_uuid { return FolderHistory::Expired }
+        let Some(elapsed) = self.cached_at.elapsed().ok() else { return FolderHistory::Untrusted };
+        if volume_uuid(path) != Some(self.db_uuid) { return FolderHistory::Untrusted }
+        if elapsed >= Duration::from_hours(24) { return FolderHistory::Expired }
         let history = folder_history(path, self.since_event_id, history_wait);
         if let FolderHistory::Unchanged { checked_through } = history {
             self.since_event_id = checked_through;
@@ -1766,26 +1768,61 @@ fn measure_for_cache(w: &Worktree, read_cached_at: Option<SystemTime>) -> (Resul
     (storage_result, update)
 }
 
-pub fn measure_all(wts: &[Worktree], history_wait: Duration) -> Vec<Result<WorktreeStorage, WorktreeErr>> {
-    let cache = load_cache();
-    let checked: Vec<(Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>, bool)> = std::thread::scope(|s| {
-        let cache = &cache;
-        let handles: Vec<_> = wts.iter().map(|w| s.spawn(move || {
-            let p = &w.path;
-            let Some(mut cached) = cache.get(p).copied() else {
-                let (storage_result, update) = measure_for_cache(w, None);
-                return (storage_result, update, false)
-            };
-            match cached.revalidate(p, history_wait) {
-                FolderHistory::Unchanged { .. } => (Ok(cached.storage), Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }), false),
-                FolderHistory::Changed | FolderHistory::Unfinished => (Ok(cached.storage), None, true),
-                FolderHistory::Expired => {
-                    let (storage_result, update) = measure_for_cache(w, Some(cached.cached_at));
-                    (storage_result, update, false)
-                }
+const MIN_WALK_THREADS: usize = 4;
+const MAX_WALK_THREADS: usize = 8;
+
+fn walk_thread_limit() -> usize {
+    std::thread::available_parallelism().map_or(MIN_WALK_THREADS, std::num::NonZero::get).clamp(MIN_WALK_THREADS, MAX_WALK_THREADS)
+}
+
+fn map_with_walk_limit<T: Sync, R: Send>(items: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, R)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..walk_thread_limit().min(items.len())).map(|_| s.spawn(|| {
+            let mut done = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(index) else { return done };
+                done.push((index, each(item)));
             }
         })).collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+fn revalidate_all<'a>(cache: &HashMap<PathBuf, WorktreeStorageCacheEntry>, paths: impl Iterator<Item = &'a PathBuf>, history_wait: Duration) -> Vec<Option<(WorktreeStorageCacheEntry, FolderHistory)>> {
+    std::thread::scope(|s| {
+        let handles: Vec<_> = paths.map(|p| cache.get(p).copied().map(|mut cached| s.spawn(move || {
+            let history = cached.revalidate(p, history_wait);
+            (cached, history)
+        }))).collect();
+        handles.into_iter().map(|h| h.map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))).collect()
+    })
+}
+
+pub fn measure_all(wts: &[Worktree], history_wait: Duration, progress: &(dyn Fn(usize, usize) + Sync)) -> Vec<Result<WorktreeStorage, WorktreeErr>> {
+    let cache = load_cache();
+    let revalidated: Vec<(&Worktree, Option<(WorktreeStorageCacheEntry, FolderHistory)>)> = wts.iter().zip(revalidate_all(&cache, wts.iter().map(|w| &w.path), history_wait)).collect();
+    let walk_count = revalidated.iter().filter(|(_, checked)| matches!(checked, None | Some((_, FolderHistory::Untrusted)))).count();
+    let walked = std::sync::Mutex::new(0);
+    if walk_count > 0 {
+        progress(0, walk_count);
+    }
+    let walk = |w: &Worktree, read_cached_at: Option<SystemTime>| {
+        let (storage_result, update) = measure_for_cache(w, read_cached_at);
+        if let Ok(mut walked) = walked.lock() {
+            *walked += 1;
+            progress(*walked, walk_count);
+        }
+        (storage_result, update, false)
+    };
+    let checked: Vec<(Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>, bool)> = map_with_walk_limit(&revalidated, |&(w, checked)| match checked {
+        None => walk(w, None),
+        Some((cached, FolderHistory::Untrusted)) => walk(w, Some(cached.cached_at)),
+        Some((cached, FolderHistory::Unchanged { .. })) => (Ok(cached.storage), Some(CacheUpdate { path: w.path.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }), false),
+        Some((cached, FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished)) => (Ok(cached.storage), None, true),
     });
     let mut storages = Vec::with_capacity(checked.len());
     let mut updates = Vec::new();
@@ -1821,17 +1858,11 @@ pub fn refresh_cache(paths: &[PathBuf]) {
     let Some(lock) = cache_folder().and_then(|folder| lock_file(&folder.join(REFRESH_LOCK_FILE))) else { return };
     if lock.try_lock().is_err() { return }
     let cache = load_cache();
-    let updates: Vec<CacheUpdate> = std::thread::scope(|s| {
-        let cache = &cache;
-        let handles: Vec<_> = paths.iter().map(|p| s.spawn(move || {
-            let mut cached = cache.get(p).copied()?;
-            match cached.revalidate(p, Duration::MAX) {
-                FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }),
-                FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
-            }
-        })).collect();
-        handles.into_iter().filter_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
-    });
+    let revalidated: Vec<(&PathBuf, (WorktreeStorageCacheEntry, FolderHistory))> = paths.iter().zip(revalidate_all(&cache, paths.iter(), Duration::MAX)).filter_map(|(p, checked)| Some((p, checked?))).collect();
+    let updates: Vec<CacheUpdate> = map_with_walk_limit(&revalidated, |&(p, (cached, history))| match history {
+        FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }),
+        FolderHistory::Untrusted | FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
+    }).into_iter().flatten().collect();
     if !updates.is_empty() {
         update_cache(|cache| updates.into_iter().for_each(|update| update.apply(cache)));
     }
@@ -2427,6 +2458,33 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(entry.since_event_id, 0);
         Ok(std::fs::remove_dir_all(&root)?)
+    }
+
+    #[test]
+    fn revalidate_lets_day_old_entry_show_while_entry_from_other_volume_is_measured_again() -> TestResult {
+        let (root, mut entry) = storage_cache_folders("cache-expired")?;
+        let watched = root.join("watched");
+        entry.cached_at = SystemTime::now() - Duration::from_hours(25);
+        assert!(matches!(entry.revalidate(&watched, Duration::from_secs(10)), FolderHistory::Expired));
+        entry.db_uuid = [0; 16];
+        assert!(matches!(entry.revalidate(&watched, Duration::from_secs(10)), FolderHistory::Untrusted));
+        Ok(std::fs::remove_dir_all(&root)?)
+    }
+
+    #[test]
+    fn map_with_walk_limit_keeps_order_and_never_runs_more_walks_than_the_limit_at_once() {
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..40).collect();
+        let results = map_with_walk_limit(&items, |&item| {
+            peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(10));
+            running.fetch_sub(1, Ordering::SeqCst);
+            item * 2
+        });
+        assert_eq!(results, items.iter().map(|item| item * 2).collect::<Vec<_>>());
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(peak > 1 && peak <= walk_thread_limit(), "peak {peak} walks at once, limit {}", walk_thread_limit());
     }
 
     fn literal_cache_entry(cached_at: SystemTime) -> WorktreeStorageCacheEntry {

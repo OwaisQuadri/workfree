@@ -5,9 +5,9 @@ mod shell_hook;
 use commands::*;
 use shell_hook::{Shell, ShellHookErr};
 use std::process::ExitCode;
-use std::{collections::HashSet, error::Error, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
+use std::{collections::HashSet, error::Error, io::IsTerminal, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ Closed, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
+use workfree_rust::{ Closed, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, WorktreeStorage, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
 
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -88,17 +88,52 @@ fn record_close(repo: PathBuf, path: PathBuf, branch: Option<String>, closed: &C
     ReclaimRecord { closed_at, repo, path, branch, freed: storage.private, allocated: storage.allocated, is_forced, objects_freed: closed.objects_freed }.append(&ledger)
 }
 
+fn saved_percent_suffix(saved: u64, allocated: u64) -> String {
+    if allocated == 0 { return String::new() }
+    let percent = (saved as u128 * 100 + allocated as u128 / 2) / allocated as u128;
+    format!(" ({percent}%)")
+}
+
 #[derive(Clone, Copy, Default)]
-struct Saved {
+struct StorageTotal {
     count: usize,
+    unmeasured: usize,
     allocated: u64,
+    private: u64,
     saved: u64,
 }
 
-fn saved_line(saved: Saved) -> String {
-    let noun = if saved.count == 1 { "worktree" } else { "worktrees" };
-    let percent = (saved.saved as u128 * 100 + saved.allocated as u128 / 2) / (saved.allocated as u128).max(1);
-    format!("{} {noun} · {} allocated · {} saved by copy-on-write ({percent}%)", saved.count, format_bytes(saved.allocated), format_bytes(saved.saved))
+impl StorageTotal {
+    fn add(&mut self, storage: Option<&WorktreeStorage>) {
+        self.count += 1;
+        match storage {
+            Some(storage) => {
+                self.allocated = self.allocated.saturating_add(storage.allocated);
+                self.private = self.private.saturating_add(storage.private);
+                self.saved = self.saved.saturating_add(storage.storage_saved());
+            }
+            None => self.unmeasured += 1,
+        }
+    }
+
+    fn summary_line(&self) -> String {
+        let noun = if self.count == 1 { "worktree" } else { "worktrees" };
+        let unmeasured = if self.unmeasured == 0 { String::new() } else { format!(" · {} not measured", self.unmeasured) };
+        format!("{} {noun} · {} on disk · {} saved by copy-on-write{}{unmeasured}", self.count, format_bytes(self.private), format_bytes(self.saved), saved_percent_suffix(self.saved, self.allocated))
+    }
+
+    fn storage_cells(&self) -> [String; 2] {
+        if self.unmeasured > 0 { return ["?", "?"].map(String::from) }
+        [format_bytes(self.private), format!("{}{}", format_bytes(self.saved), saved_percent_suffix(self.saved, self.allocated))]
+    }
+}
+
+fn print_table<const N: usize>(rows: &[[String; N]], left_aligned_count: usize) {
+    let widths: [usize; N] = std::array::from_fn(|column| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0));
+    for row in rows {
+        let cells: Vec<String> = row.iter().zip(widths).enumerate().map(|(column, (cell, width))| if column < left_aligned_count { format!("{cell:<width$}") } else { format!("{cell:>width$}") }).collect();
+        println!("{}", cells.join("  "));
+    }
 }
 
 fn reclaimed_line(reclaimed: Option<Reclaimed>) -> String {
@@ -108,6 +143,15 @@ fn reclaimed_line(reclaimed: Option<Reclaimed>) -> String {
             format!("{} {noun} closed · {} reclaimed (tracked since {})", reclaimed.count, format_bytes(reclaimed.freed), format_date(reclaimed.since))
         }
         _ => "no worktrees closed yet".to_owned(),
+    }
+}
+
+fn show_measuring_progress(walked: usize, walk_count: usize) {
+    if !std::io::stderr().is_terminal() { return }
+    if walked < walk_count {
+        eprint!("\rwf: measuring worktrees {walked}/{walk_count}");
+    } else {
+        eprint!("\r\x1b[2K");
     }
 }
 
@@ -157,31 +201,29 @@ fn status(is_all: bool, history_wait: Duration) -> Result<(), WorktreeErr> {
             owners.push(index);
         }
     }
-    let mut saved = vec![Saved::default(); paths.len()];
-    for (storage, &owner) in measure_all(&linked, history_wait).into_iter().zip(&owners) {
-        saved[owner].count += 1;
-        match storage {
-            Ok(storage) => {
-                saved[owner].allocated = saved[owner].allocated.saturating_add(storage.allocated);
-                saved[owner].saved = saved[owner].saved.saturating_add(storage.storage_saved());
-            }
-            Err(e) => eprintln!("wf: {}", match e.source() { Some(source) => format!("{e}: {source}"), None => e.to_string() }),
+    let mut totals = vec![StorageTotal::default(); paths.len()];
+    let mut total = StorageTotal::default();
+    for (storage, &owner) in measure_all(&linked, history_wait, &show_measuring_progress).into_iter().zip(&owners) {
+        if let Err(e) = &storage {
+            eprintln!("wf: {}", match e.source() { Some(source) => format!("{e}: {source}"), None => e.to_string() });
         }
+        totals[owner].add(storage.as_ref().ok());
+        total.add(storage.as_ref().ok());
     }
 
-    if let (false, [repo], [saved]) = (is_all, paths.as_slice(), saved.as_slice()) {
-        println!("{}", saved_line(*saved));
-        println!("{}", reclaimed_line(reclaimed.get(repo).copied()));
-        return Ok(())
+    if is_all && !paths.is_empty() {
+        let mut rows = vec![["REPOSITORY", "WORKTREES", "ON DISK", "SAVED", "RECLAIMED"].map(String::from)];
+        for (repo, repo_total) in paths.iter().zip(&totals) {
+            let [on_disk, saved] = repo_total.storage_cells();
+            let freed = reclaimed.get(repo).map_or(0, |reclaimed| reclaimed.freed);
+            rows.push([format_path(repo), repo_total.count.to_string(), on_disk, saved, format_bytes(freed)]);
+        }
+        print_table(&rows, 1);
+        println!();
     }
-    for (repo, saved) in paths.iter().zip(&saved) {
-        let freed = reclaimed.get(repo).map_or(0, |reclaimed| reclaimed.freed);
-        println!("{} · {} · {} reclaimed", format_path(repo), saved_line(*saved), format_bytes(freed));
-    }
-    if !paths.is_empty() { println!() }
-    let total_saved = saved.iter().fold(Saved::default(), |total, saved| Saved { count: total.count + saved.count, allocated: total.allocated.saturating_add(saved.allocated), saved: total.saved.saturating_add(saved.saved) });
-    let total_reclaimed = reclaimed.values().copied().reduce(|total, reclaimed| Reclaimed { count: total.count + reclaimed.count, freed: total.freed.saturating_add(reclaimed.freed), since: total.since.min(reclaimed.since) });
-    println!("{}", saved_line(total_saved));
+    let counted_reclaimed: Vec<Reclaimed> = if is_all { reclaimed.values().copied().collect() } else { paths.iter().filter_map(|repo| reclaimed.get(repo)).copied().collect() };
+    let total_reclaimed = counted_reclaimed.into_iter().reduce(|total, reclaimed| Reclaimed { count: total.count + reclaimed.count, freed: total.freed.saturating_add(reclaimed.freed), since: total.since.min(reclaimed.since) });
+    println!("{}", total.summary_line());
     println!("{}", reclaimed_line(total_reclaimed));
     Ok(())
 }
@@ -212,11 +254,11 @@ fn main() -> ExitCode {
             match Worktree::list(path.as_deref().map(Path::new)) {
                 Ok(wts) => {
                     remember(&wts);
-                    let wts_storage_used = measure_all(&wts, history_wait);
+                    let wts_storage_used = measure_all(&wts, history_wait, &show_measuring_progress);
 
-                    let mut row_items: Vec<[String; 5]> = Vec::new();
+                    let mut rows = vec![["   BRANCH", "PATH", "ON DISK", "SAVED"].map(String::from)];
                     let mut errors: Vec<String> = Vec::new();
-                    let (mut total_allocated, mut total_saved) = (0u64, 0u64);
+                    let mut total = StorageTotal::default();
                     let cwd = std::env::current_dir().ok();
                     let current = cwd.as_deref().and_then(|dir| Worktree::containing(&wts, dir));
                     for (wt, storage) in wts.iter().zip(&wts_storage_used) {
@@ -228,33 +270,27 @@ fn main() -> ExitCode {
                         branch.push(' ');
                         branch.push_str(if wt.xcslot_number().is_some() { "xcslot" } else { wt.branch.as_deref().unwrap_or("(detached)") });
                         let path = format_path(&wt.path);
+                        if !wt.is_main() {
+                            total.add(storage.as_ref().ok());
+                        }
                         let row = match storage {
                             Ok(storage) => {
-                                total_allocated += storage.allocated;
-                                let saved = if wt.is_main() { "—".to_owned() } else {
-                                    let saved = storage.storage_saved();
-                                    total_saved += saved;
-                                    let percent = (saved as u128 * 100 + storage.allocated as u128 / 2) / (storage.allocated as u128).max(1);
-                                    format!("{} ({percent}%)", format_bytes(saved))
-                                };
-                                [branch, path, format_bytes(storage.allocated), format_bytes(storage.private), saved]
+                                if wt.is_main() {
+                                    [branch, path, format_bytes(storage.allocated), "—".to_owned()]
+                                } else {
+                                    [branch, path, format_bytes(storage.private), format!("{}{}", format_bytes(storage.storage_saved()), saved_percent_suffix(storage.storage_saved(), storage.allocated))]
+                                }
                             },
                             Err(e) => {
                                 errors.push(match e.source() { Some(source) => format!("{e}: {source}"), None => e.to_string() });
-                                [branch, path, "?".to_owned(), "?".to_owned(), "?".to_owned()]
+                                [branch, path, "?".to_owned(), "?".to_owned()]
                             },
                         };
-                        row_items.push(row);
+                        rows.push(row);
                     }
 
-                    let header = ["   BRANCH", "PATH", "ALLOCATED", "PRIVATE", "SAVED"].map(String::from);
-                    let width = |column: usize| row_items.iter().chain([&header]).map(|row| row[column].chars().count()).max().unwrap_or(0);
-                    let (w0, w1, w2, w3, w4) = (width(0), width(1), width(2), width(3), width(4));
-                    let noun = if row_items.len() == 1 { "worktree" } else { "worktrees" };
-                    println!("{} {noun} · {} allocated · {} saved by copy-on-write\n", row_items.len(), format_bytes(total_allocated), format_bytes(total_saved));
-                    for row in std::iter::once(&header).chain(&row_items) {
-                        println!("{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:>w4$}", row[0], row[1], row[2], row[3], row[4]);
-                    }
+                    println!("{}\n", total.summary_line());
+                    print_table(&rows, 2);
                     for error in &errors {
                         eprintln!("wf: {error}");
                     }
