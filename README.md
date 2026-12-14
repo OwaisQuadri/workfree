@@ -30,7 +30,7 @@ wf close
 `wf list` shows what each worktree shares with the main checkout:
 
 ```text
-2 worktrees · 929 MB allocated · 464 MB saved by copy-on-write
+1 worktree · 464 MB allocated · 4.10 kB private · 464 MB saved by copy-on-write (100%)
 
    BRANCH  PATH                       ALLOCATED  PRIVATE          SAVED
 *  main    ~/code/app                    465 MB   217 kB              —

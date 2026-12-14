@@ -144,6 +144,25 @@ fn status_and_list_do_not_disagree_on_worktree_count_and_sizes() -> TestResult {
 }
 
 #[test]
+fn status_all_prints_repositories_as_aligned_table_like_list() -> TestResult {
+    let scratch = Scratch::new("status-all")?;
+    let status = String::from_utf8(scratch.wf(&["status", "-a"])?.stdout)?;
+    let lines: Vec<&str> = status.lines().collect();
+    let blank = lines.iter().position(|line| line.is_empty()).ok_or("wf status -a printed no blank line")?;
+    let (table, footer) = (&lines[..blank], &lines[blank + 1..]);
+    let header = table.first().ok_or("wf status -a printed no table")?;
+    assert_eq!(header.split_whitespace().collect::<Vec<_>>(), ["REPOSITORY", "WORKTREES", "ALLOCATED", "PRIVATE", "SAVED", "RECLAIMED"], "{status}");
+    assert!(table[1..].iter().any(|row| row.starts_with("~/repo ")), "{status}");
+    assert!(table.iter().all(|row| row.chars().count() == header.chars().count()), "{status}");
+    assert_eq!(footer.len(), 2, "{status}");
+    let summary = footer[0];
+    assert!(summary.starts_with("1 worktree · "), "{summary}");
+    assert!(summary.contains(" allocated · ") && summary.contains(" private · ") && summary.contains(" saved by copy-on-write"), "{summary}");
+    assert_eq!(footer[1], "no worktrees closed yet");
+    Ok(scratch.remove()?)
+}
+
+#[test]
 fn list_within_history_wait_starts_no_helper() -> TestResult {
     let scratch = Scratch::new("no-timeout")?;
     scratch.wf_list(&[])?;
