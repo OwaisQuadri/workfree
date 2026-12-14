@@ -187,6 +187,10 @@ fn on_disk_counts_only_blocks_a_clone_does_not_share() -> TestResult {
     let lines: Vec<&str> = listed.lines().collect();
     let header: Vec<&str> = lines.get(2).ok_or("wf list printed no table")?.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).collect();
     assert_eq!(header, ["BRANCH", "PATH", "ON DISK", "SAVED"], "{listed}");
+    let main_row = lines.iter().find(|line| line.starts_with('*')).ok_or("wf list printed no row for the main checkout")?;
+    let main_cells: Vec<&str> = main_row.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).collect();
+    let [_, _, main_on_disk, _] = main_cells[..] else { return Err(format!("unexpected row: {main_row}").into()) };
+    assert!(parse_bytes(main_on_disk)? > size * 0.99, "{listed}");
     let row = lines.iter().find(|line| line.contains("~/feature")).ok_or("wf list printed no row for the worktree")?;
     let cells: Vec<&str> = row.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).collect();
     let [_, _, on_disk, saved] = cells[..] else { return Err(format!("unexpected row: {row}").into()) };
