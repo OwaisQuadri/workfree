@@ -32,10 +32,14 @@ impl Scratch {
         Ok(())
     }
 
-    fn wf_list(&self, extra: &[&str]) -> Res<Output> {
-        let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&self.repo).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").env("WF_NO_AUTO_CLOSE", "1").arg("list").args(extra).output()?;
+    fn wf(&self, args: &[&str]) -> Res<Output> {
+        let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(&self.repo).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").env("WF_NO_AUTO_CLOSE", "1").args(args).output()?;
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         Ok(out)
+    }
+
+    fn wf_list(&self, extra: &[&str]) -> Res<Output> {
+        self.wf(&[&["list"], extra].concat())
     }
 
     fn cache_folder(&self) -> PathBuf {
@@ -125,6 +129,17 @@ fn list_with_day_old_cache_prints_cached_size_without_measuring_and_helper_measu
     }
     wait_for_helper_end(&scratch)?;
     assert!(scratch.cached_private().is_some_and(|private| private < 7_000_000_000));
+    Ok(scratch.remove()?)
+}
+
+#[test]
+fn status_and_list_do_not_disagree_on_worktree_count_and_sizes() -> TestResult {
+    let scratch = Scratch::new("status-list")?;
+    let listed = String::from_utf8(scratch.wf_list(&[])?.stdout)?;
+    let status = String::from_utf8(scratch.wf(&["status"])?.stdout)?;
+    let list_summary = listed.lines().next().ok_or("wf list printed nothing")?;
+    assert_eq!(status.lines().next(), Some(list_summary));
+    assert!(list_summary.starts_with("1 worktree · "), "{list_summary}");
     Ok(scratch.remove()?)
 }
 
