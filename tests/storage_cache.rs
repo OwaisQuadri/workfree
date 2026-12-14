@@ -151,14 +151,50 @@ fn status_all_prints_repositories_as_aligned_table_like_list() -> TestResult {
     let blank = lines.iter().position(|line| line.is_empty()).ok_or("wf status -a printed no blank line")?;
     let (table, footer) = (&lines[..blank], &lines[blank + 1..]);
     let header = table.first().ok_or("wf status -a printed no table")?;
-    assert_eq!(header.split_whitespace().collect::<Vec<_>>(), ["REPOSITORY", "WORKTREES", "ALLOCATED", "PRIVATE", "SAVED", "RECLAIMED"], "{status}");
+    assert_eq!(header.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).collect::<Vec<_>>(), ["REPOSITORY", "WORKTREES", "ON DISK", "SAVED", "RECLAIMED"], "{status}");
     assert!(table[1..].iter().any(|row| row.starts_with("~/repo ")), "{status}");
     assert!(table.iter().all(|row| row.chars().count() == header.chars().count()), "{status}");
     assert_eq!(footer.len(), 2, "{status}");
     let summary = footer[0];
     assert!(summary.starts_with("1 worktree · "), "{summary}");
-    assert!(summary.contains(" allocated · ") && summary.contains(" private · ") && summary.contains(" saved by copy-on-write"), "{summary}");
+    assert!(summary.contains(" on disk · ") && summary.contains(" saved by copy-on-write"), "{summary}");
+    assert!(!summary.contains("allocated") && !summary.contains("private"), "{summary}");
     assert_eq!(footer[1], "no worktrees closed yet");
+    Ok(scratch.remove()?)
+}
+
+fn parse_bytes(cell: &str) -> Res<f64> {
+    let mut parts = cell.split_whitespace();
+    let number: f64 = parts.next().ok_or("empty size")?.parse()?;
+    let exponent = match parts.next().ok_or("size has no unit")? {
+        "B" => 0,
+        "kB" => 3,
+        "MB" => 6,
+        "GB" => 9,
+        unit => return Err(format!("unknown unit {unit}").into()),
+    };
+    Ok(number * 10f64.powi(exponent))
+}
+
+#[test]
+fn on_disk_counts_only_blocks_a_clone_does_not_share() -> TestResult {
+    let scratch = Scratch::new("on-disk")?;
+    let size = 20_000_000.0;
+    std::fs::write(scratch.repo.join("big"), vec![7u8; 20_000_000])?;
+    let copied = Command::new("cp").arg("-c").arg(scratch.repo.join("big")).arg(scratch.worktree.join("big")).status()?;
+    assert!(copied.success());
+    let listed = String::from_utf8(scratch.wf_list(&[])?.stdout)?;
+    let lines: Vec<&str> = listed.lines().collect();
+    let header: Vec<&str> = lines.get(2).ok_or("wf list printed no table")?.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).collect();
+    assert_eq!(header, ["BRANCH", "PATH", "ON DISK", "SAVED"], "{listed}");
+    let row = lines.iter().find(|line| line.contains("~/feature")).ok_or("wf list printed no row for the worktree")?;
+    let cells: Vec<&str> = row.split("  ").map(str::trim).filter(|cell| !cell.is_empty()).collect();
+    let [_, _, on_disk, saved] = cells[..] else { return Err(format!("unexpected row: {row}").into()) };
+    let saved = saved.split(" (").next().ok_or("empty saved cell")?;
+    assert!(parse_bytes(on_disk)? < size / 100.0, "{listed}");
+    assert!(parse_bytes(saved)? > size * 0.99, "{listed}");
+    let summary = lines.first().ok_or("wf list printed nothing")?;
+    assert!(summary.starts_with(&format!("1 worktree · {on_disk} on disk · {saved} saved by copy-on-write")), "{listed}");
     Ok(scratch.remove()?)
 }
 

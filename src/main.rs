@@ -119,12 +119,12 @@ impl StorageTotal {
     fn summary_line(&self) -> String {
         let noun = if self.count == 1 { "worktree" } else { "worktrees" };
         let unmeasured = if self.unmeasured == 0 { String::new() } else { format!(" · {} not measured", self.unmeasured) };
-        format!("{} {noun} · {} allocated · {} private · {} saved by copy-on-write{}{unmeasured}", self.count, format_bytes(self.allocated), format_bytes(self.private), format_bytes(self.saved), saved_percent_suffix(self.saved, self.allocated))
+        format!("{} {noun} · {} on disk · {} saved by copy-on-write{}{unmeasured}", self.count, format_bytes(self.private), format_bytes(self.saved), saved_percent_suffix(self.saved, self.allocated))
     }
 
-    fn storage_cells(&self) -> [String; 3] {
-        if self.unmeasured > 0 { return ["?", "?", "?"].map(String::from) }
-        [format_bytes(self.allocated), format_bytes(self.private), format!("{}{}", format_bytes(self.saved), saved_percent_suffix(self.saved, self.allocated))]
+    fn storage_cells(&self) -> [String; 2] {
+        if self.unmeasured > 0 { return ["?", "?"].map(String::from) }
+        [format_bytes(self.private), format!("{}{}", format_bytes(self.saved), saved_percent_suffix(self.saved, self.allocated))]
     }
 }
 
@@ -212,11 +212,11 @@ fn status(is_all: bool, history_wait: Duration) -> Result<(), WorktreeErr> {
     }
 
     if is_all && !paths.is_empty() {
-        let mut rows = vec![["REPOSITORY", "WORKTREES", "ALLOCATED", "PRIVATE", "SAVED", "RECLAIMED"].map(String::from)];
+        let mut rows = vec![["REPOSITORY", "WORKTREES", "ON DISK", "SAVED", "RECLAIMED"].map(String::from)];
         for (repo, repo_total) in paths.iter().zip(&totals) {
-            let [allocated, private, saved] = repo_total.storage_cells();
+            let [on_disk, saved] = repo_total.storage_cells();
             let freed = reclaimed.get(repo).map_or(0, |reclaimed| reclaimed.freed);
-            rows.push([format_path(repo), repo_total.count.to_string(), allocated, private, saved, format_bytes(freed)]);
+            rows.push([format_path(repo), repo_total.count.to_string(), on_disk, saved, format_bytes(freed)]);
         }
         print_table(&rows, 1);
         println!();
@@ -256,7 +256,7 @@ fn main() -> ExitCode {
                     remember(&wts);
                     let wts_storage_used = measure_all(&wts, history_wait, &show_measuring_progress);
 
-                    let mut rows = vec![["   BRANCH", "PATH", "ALLOCATED", "PRIVATE", "SAVED"].map(String::from)];
+                    let mut rows = vec![["   BRANCH", "PATH", "ON DISK", "SAVED"].map(String::from)];
                     let mut errors: Vec<String> = Vec::new();
                     let mut total = StorageTotal::default();
                     let cwd = std::env::current_dir().ok();
@@ -275,12 +275,15 @@ fn main() -> ExitCode {
                         }
                         let row = match storage {
                             Ok(storage) => {
-                                let saved = if wt.is_main() { "—".to_owned() } else { format!("{}{}", format_bytes(storage.storage_saved()), saved_percent_suffix(storage.storage_saved(), storage.allocated)) };
-                                [branch, path, format_bytes(storage.allocated), format_bytes(storage.private), saved]
+                                if wt.is_main() {
+                                    [branch, path, format_bytes(storage.allocated), "—".to_owned()]
+                                } else {
+                                    [branch, path, format_bytes(storage.private), format!("{}{}", format_bytes(storage.storage_saved()), saved_percent_suffix(storage.storage_saved(), storage.allocated))]
+                                }
                             },
                             Err(e) => {
                                 errors.push(match e.source() { Some(source) => format!("{e}: {source}"), None => e.to_string() });
-                                [branch, path, "?".to_owned(), "?".to_owned(), "?".to_owned()]
+                                [branch, path, "?".to_owned(), "?".to_owned()]
                             },
                         };
                         rows.push(row);
