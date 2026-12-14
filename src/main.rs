@@ -5,7 +5,7 @@ mod shell_hook;
 use commands::*;
 use shell_hook::{Shell, ShellHookErr};
 use std::process::ExitCode;
-use std::{collections::HashSet, error::Error, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
+use std::{collections::HashSet, error::Error, io::IsTerminal, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 use clap::Parser;
 use workfree_rust::{ Closed, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
 
@@ -111,6 +111,15 @@ fn reclaimed_line(reclaimed: Option<Reclaimed>) -> String {
     }
 }
 
+fn show_measuring_progress(walked: usize, walk_count: usize) {
+    if !std::io::stderr().is_terminal() { return }
+    if walked < walk_count {
+        eprint!("\rwf: measuring worktrees {walked}/{walk_count}");
+    } else {
+        eprint!("\r\x1b[2K");
+    }
+}
+
 fn status(is_all: bool, history_wait: Duration) -> Result<(), WorktreeErr> {
     let cwd = std::env::current_dir().map_err(|_| WorktreeErr::InvalidPath)?;
     let current = Worktree::list(Some(&cwd)).and_then(|wts| {
@@ -158,7 +167,7 @@ fn status(is_all: bool, history_wait: Duration) -> Result<(), WorktreeErr> {
         }
     }
     let mut saved = vec![Saved::default(); paths.len()];
-    for (storage, &owner) in measure_all(&linked, history_wait).into_iter().zip(&owners) {
+    for (storage, &owner) in measure_all(&linked, history_wait, &show_measuring_progress).into_iter().zip(&owners) {
         saved[owner].count += 1;
         match storage {
             Ok(storage) => {
@@ -212,7 +221,7 @@ fn main() -> ExitCode {
             match Worktree::list(path.as_deref().map(Path::new)) {
                 Ok(wts) => {
                     remember(&wts);
-                    let wts_storage_used = measure_all(&wts, history_wait);
+                    let wts_storage_used = measure_all(&wts, history_wait, &show_measuring_progress);
 
                     let mut row_items: Vec<[String; 5]> = Vec::new();
                     let mut errors: Vec<String> = Vec::new();

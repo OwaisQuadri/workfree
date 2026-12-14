@@ -104,6 +104,31 @@ fn list_after_change_prints_cached_size_and_helper_caches_new_size() -> TestResu
 }
 
 #[test]
+fn list_with_day_old_cache_prints_cached_size_without_measuring_and_helper_measures_again() -> TestResult {
+    let scratch = Scratch::new("expired")?;
+    let first = scratch.wf_list(&[])?;
+    assert!(first.stderr.is_empty(), "{}", String::from_utf8_lossy(&first.stderr));
+    let file = scratch.cache_folder().join("WorktreeStorageCacheEntries.json");
+    let mut cache: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    let key = scratch.worktree.to_str().ok_or("worktree path is not UTF-8")?;
+    let entry = &mut cache[key];
+    let day_old = entry["cached_at"]["secs_since_epoch"].as_u64().ok_or("no cached_at")? - 25 * 60 * 60;
+    entry["cached_at"]["secs_since_epoch"] = day_old.into();
+    entry["storage"] = serde_json::json!({ "allocated": 7_000_000_000u64, "private": 7_000_000_000u64 });
+    std::fs::write(&file, serde_json::to_vec(&cache)?)?;
+    let second = scratch.wf_list(&[])?;
+    assert!(String::from_utf8_lossy(&second.stdout).contains("7.00 GB"), "{}", String::from_utf8_lossy(&second.stdout));
+    let started = Instant::now();
+    while scratch.cache_entry().and_then(|entry| entry["cached_at"]["secs_since_epoch"].as_u64()).is_none_or(|secs| secs <= day_old) {
+        if started.elapsed() > Duration::from_secs(20) { return Err("the cache refresh helper did not measure the day-old entry again".into()) }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_for_helper_end(&scratch)?;
+    assert!(scratch.cached_private().is_some_and(|private| private < 7_000_000_000));
+    Ok(scratch.remove()?)
+}
+
+#[test]
 fn list_within_history_wait_starts_no_helper() -> TestResult {
     let scratch = Scratch::new("no-timeout")?;
     scratch.wf_list(&[])?;
