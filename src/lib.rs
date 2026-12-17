@@ -1159,28 +1159,13 @@ fn changed_paths(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
 fn discard_changes(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
     let changed = changed_paths(checkout)?;
     if changed.is_empty() { return Ok(changed) }
-    make_checkout_dirs_owner_writable(checkout);
+    make_dirs_owner_writable(checkout);
     if git(checkout, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
         git(checkout, &["reset", "-q", "--hard", "HEAD"])?;
     }
     git(checkout, &["clean", "-q", "-ffd"])?;
     let left = changed_paths(checkout)?;
     Ok(changed.into_iter().filter(|path| !left.contains(path)).collect())
-}
-
-fn make_checkout_dirs_owner_writable(dir: &Path) {
-    let Ok(metadata) = std::fs::symlink_metadata(dir) else { return };
-    if !metadata.is_dir() { return }
-    let mode = metadata.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700));
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        if entry.file_name() != ".git" && entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-            make_checkout_dirs_owner_writable(&entry.path());
-        }
-    }
 }
 
 fn replicate_dir(src_dir: &Path, dst_dir: &Path, wf_ignore: &WfIgnore, nested: &[&Path], is_root: bool, is_cloned: &mut bool) -> Result<(), WorktreeErr> {

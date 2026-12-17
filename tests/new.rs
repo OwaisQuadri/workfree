@@ -204,6 +204,22 @@ fn new_branch_removes_copy_of_nested_read_only_untracked_folders() -> TestResult
 }
 
 #[test]
+fn new_branch_removes_copy_of_untracked_nested_repo_with_read_only_git_folder() -> TestResult {
+    let s = Scratch::new("read-only-nested-git")?;
+    let nested = s.repo.join("n");
+    std::fs::create_dir(&nested)?;
+    git(&nested, &["init", "-q"])?;
+    let chmod = Command::new("chmod").args(["-R", "a-w"]).arg(nested.join(".git")).status()?;
+    assert!(chmod.success());
+    let nested_git = modes_and_inodes(&nested.join(".git"))?;
+    new_starts_clean_and_keeps_source(&s, 1)?;
+    assert!(!s.root.join("repo.worktrees/feat/n").exists());
+    assert!(s.root.join("repo.worktrees/feat/.git").is_file());
+    assert_eq!(modes_and_inodes(&nested.join(".git"))?, nested_git);
+    Ok(())
+}
+
+#[test]
 fn keep_changes_keeps_source_changes_in_new_branch() -> TestResult {
     let s = Scratch::new("keep-changes")?;
     let source_status = dirty(&s)?;
