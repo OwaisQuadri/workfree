@@ -230,6 +230,13 @@ fn move_into_trash(s: &Scratch, wt: &Path, folder: &str, head: &str) -> Res<Path
     Ok(entry)
 }
 
+fn commit_notes(s: &Scratch, wt: &Path) -> Res<()> {
+    std::fs::write(wt.join("notes.txt"), "work")?;
+    s.git(wt, &["add", "notes.txt"])?;
+    s.git(wt, &["commit", "-qm", "notes"])?;
+    Ok(())
+}
+
 fn write_state(s: &Scratch, pending: &[&str], deleting: &[&Path]) -> Res<()> {
     let state = serde_json::json!({ "repos": { s.repo.to_str().ok_or("path is not UTF-8")?: { "checked_at": 0, "pending": pending, "deleting": deleting } } });
     std::fs::create_dir_all(s.support(""))?;
@@ -238,25 +245,40 @@ fn write_state(s: &Scratch, pending: &[&str], deleting: &[&Path]) -> Res<()> {
 }
 
 #[test]
-fn idle_worktree_auto_closes_with_checkpoint_and_next_command_prints_it() -> TestResult {
+fn idle_clean_worktree_auto_closes_and_next_command_prints_it() -> TestResult {
     let s = Scratch::new("idle", "2s")?;
     let wt = s.new_worktree("feat")?;
-    std::fs::write(wt.join("notes.txt"), "work")?;
+    commit_notes(&s, &wt)?;
     wait_past(Duration::from_secs(2));
     s.check(&["list"])?;
     assert!(!wt.exists());
     assert!(std::fs::read_dir(s.root.join("repo.worktrees")).map_or(true, |mut entries| entries.next().is_none()));
     assert_eq!(s.git(&s.repo, &["worktree", "list", "--porcelain"])?.lines().filter(|line| line.starts_with("worktree ")).count(), 1);
     assert_eq!(s.git(&s.repo, &["show", "feat:notes.txt"])?, "work");
-    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%s", "feat"])?, "wf: checkpoint");
-    let sha = s.git(&s.repo, &["rev-parse", "--short", "feat"])?;
+    assert_eq!(s.git(&s.repo, &["log", "-1", "--format=%s", "feat"])?, "notes");
     let next = s.wf(&["status"], true)?;
     let stderr = String::from_utf8(next.stderr)?;
     let line = stderr.lines().next().ok_or("no line")?;
-    assert!(line.starts_with(&format!("wf: auto-closed feat (checkpoint {sha}) · ")) && line.contains(" of disk freed") && line.contains(" · idle ") && line.ends_with(" seconds"), "{stderr}");
+    assert!(line.starts_with("wf: auto-closed feat · ") && line.contains(" of disk freed") && line.contains(" · idle ") && line.ends_with(" seconds"), "{stderr}");
     assert!(String::from_utf8(next.stdout)?.contains("1 worktree closed"));
     let after = s.wf(&["status"], true)?;
     assert!(!String::from_utf8(after.stderr)?.contains("auto-closed"));
+    Ok(())
+}
+
+#[test]
+fn idle_worktree_with_uncommitted_work_is_skipped_and_reported_without_a_commit() -> TestResult {
+    let s = Scratch::new("uncommitted", "2s")?;
+    let wt = s.new_worktree("feat")?;
+    let tip = s.git(&s.repo, &["rev-parse", "feat"])?;
+    std::fs::write(wt.join("notes.txt"), "work")?;
+    wait_past(Duration::from_secs(2));
+    s.check(&["list"])?;
+    assert!(wt.exists());
+    assert_eq!(s.git(&s.repo, &["rev-parse", "feat"])?, tip);
+    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "?? notes.txt");
+    let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
+    assert!(lines.starts_with(&format!("wf: auto-close skipped feat: {} has uncommitted changes", wt.display())), "{lines}");
     Ok(())
 }
 
@@ -431,7 +453,7 @@ fn edit_of_a_deep_tracked_file_after_the_scan_passed_its_folder_keeps_the_worktr
 fn write_by_path_during_the_checkpoint_cannot_reach_the_worktree() -> TestResult {
     let s = Scratch::new("late-write", "2s")?;
     let wt = s.new_worktree("late")?;
-    std::fs::write(wt.join("notes.txt"), "work")?;
+    commit_notes(&s, &wt)?;
     during_the_checkpoint(&s, &wt, || {
         let written = std::fs::write(wt.join("notes.txt"), "late");
         assert_eq!(written.map_err(|e| e.kind()), Err(std::io::ErrorKind::NotFound));
@@ -448,7 +470,7 @@ fn write_by_path_during_the_checkpoint_cannot_reach_the_worktree() -> TestResult
 fn process_inside_before_the_move_keeps_the_worktree_without_a_checkpoint() -> TestResult {
     let s = Scratch::new("inside", "2s")?;
     let wt = s.new_worktree("inside")?;
-    std::fs::write(wt.join("notes.txt"), "work")?;
+    commit_notes(&s, &wt)?;
     let tip = s.git(&s.repo, &["rev-parse", "inside"])?;
     let hold = hold_git_in(&s, &wt)?;
     wait_past(Duration::from_secs(2));
@@ -463,7 +485,7 @@ fn process_inside_before_the_move_keeps_the_worktree_without_a_checkpoint() -> T
     finished?;
     assert_eq!(std::fs::read_to_string(wt.join("notes.txt"))?, "work");
     assert_eq!(s.git(&s.repo, &["rev-parse", "inside"])?, tip);
-    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "?? notes.txt");
+    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "");
     let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
     assert!(!lines.contains("auto-close"), "{lines}");
     Ok(())
@@ -486,7 +508,7 @@ fn process_cannot_enter_after_the_move() -> TestResult {
 fn writer_with_an_open_file_keeps_the_worktree() -> TestResult {
     let s = Scratch::new("writer", "2s")?;
     let wt = s.new_worktree("writer")?;
-    std::fs::write(wt.join("notes.txt"), "work")?;
+    commit_notes(&s, &wt)?;
     let tip = s.git(&s.repo, &["rev-parse", "writer"])?;
     let hold = hold_git_in(&s, &wt)?;
     wait_past(Duration::from_secs(2));
@@ -646,7 +668,7 @@ fn stopped_close_whose_path_is_taken_stays_in_trash_and_reports_once() -> TestRe
 fn helper_killed_after_the_move_leaves_a_locked_worktree_that_the_next_command_restores() -> TestResult {
     let s = Scratch::new("killed-after-move", "2s")?;
     let wt = s.new_worktree("z")?;
-    std::fs::write(wt.join("notes.txt"), "work")?;
+    commit_notes(&s, &wt)?;
     let path = git_wrapper(&s, "case \"$(pwd -P)\" in */.git/wf-trash/*) kill -9 $PPID; exit 1 ;; esac")?;
     wait_past(Duration::from_secs(2));
     let killed = s.wf_command(&["auto-close", s.repo.to_str().ok_or("path is not UTF-8")?], true).env("PATH", &path).status()?;
@@ -659,7 +681,7 @@ fn helper_killed_after_the_move_leaves_a_locked_worktree_that_the_next_command_r
     s.wf(&["list"], true)?;
     s.wait_for_empty_trash()?;
     assert_eq!(std::fs::read_to_string(wt.join("notes.txt"))?, "work");
-    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "?? notes.txt");
+    assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "");
     let listed = s.git(&s.repo, &["worktree", "list", "--porcelain"])?;
     assert!(!listed.contains("locked") && !listed.contains("prunable"), "{listed}");
     let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
@@ -783,7 +805,7 @@ fn process_with_an_open_folder_keeps_the_worktree() -> TestResult {
 fn undeletable_trash_entry_warns_once_and_does_not_block_a_new_close_of_the_same_name() -> TestResult {
     let s = Scratch::new("undeletable", "2s")?;
     let wt = s.new_worktree("z")?;
-    std::fs::write(wt.join("notes.txt"), "work")?;
+    commit_notes(&s, &wt)?;
     assert!(Command::new("chflags").arg("uchg").arg(wt.join("notes.txt")).status()?.success());
     wait_past(Duration::from_secs(2));
     s.check(&["list"])?;
@@ -858,14 +880,14 @@ fn command_in_one_repository_closes_an_idle_worktree_of_another_known_repository
     s.git(&app, &["worktree", "add", "-q", "-b", "feat", wt.to_str().ok_or("path is not UTF-8")?])?;
     let opened = s.wf_command(&["open", "feat"], false).current_dir(&app).output()?;
     assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
-    std::fs::write(wt.join("notes.txt"), "work")?;
+    commit_notes(&s, &wt)?;
     let mut repositories = OpenOptions::new().append(true).open(s.support("repositories"))?;
     writeln!(repositories, "{}", s.root.join("gone").display())?;
     wait_past(Duration::from_secs(2));
     let out = s.check(&["list"])?;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!wt.exists());
-    assert_eq!(s.git(&app, &["log", "-1", "--format=%s", "feat"])?, "wf: checkpoint");
+    assert_eq!(s.git(&app, &["show", "feat:notes.txt"])?, "work");
     let next = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
     assert!(next.starts_with("wf: [app] auto-closed feat "), "{next}");
     Ok(())

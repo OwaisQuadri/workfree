@@ -48,6 +48,9 @@ enum AutoCloseErr {
     #[error("it has submodules; close it with wf close")]
     HasSubmodules,
 
+    #[error("{} has uncommitted changes; auto-close never commits them. Commit them, or close it with wf close", .0.display())]
+    UncommittedWork(PathBuf),
+
     #[error("could not lock it: {0}")]
     LockFailed(WorktreeErr),
 
@@ -287,7 +290,7 @@ fn check_repo(repo: &Path, file: &Path) {
 
 fn limit(repo: &Path) -> Result<Option<Duration>, AutoCloseErr> {
     let Ok(out) = Command::new("git").current_dir(repo).env_remove("GIT_CONFIG").args(["config", "--get", "wf.autoClose"]).output() else { return Ok(None) };
-    if !out.status.success() { return Ok(Some(DEFAULT_LIMIT)) }
+    if !out.status.success() { return Ok(None) }
     let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     match value.to_ascii_lowercase().as_str() {
         "false" | "no" | "off" | "0" => Ok(None),
@@ -415,6 +418,11 @@ fn close_one(wt: &Worktree, wts: &[Worktree], repo: &Path, idle: u64, walk_start
     let admin = wt.admin_folder(repo).ok_or(AutoCloseErr::NotOwned)?;
     let (Some(admin_name), Some(name)) = (admin.file_name(), wt.path.file_name()) else { return Err(AutoCloseErr::NotOwned) };
     if admin.join(MODULES_FOLDER).is_dir() { return Err(AutoCloseErr::HasSubmodules) }
+    match wt.first_with_uncommitted_work() {
+        Ok(None) => {},
+        Ok(Some(path)) => return Err(AutoCloseErr::UncommittedWork(path)),
+        Err(e) => return Err(AutoCloseErr::Refused(e.to_string())),
+    }
     let record = CloseRecord { original: wt.path.clone(), admin: admin.clone(), head: wt.head_commit() };
     let trash = repo.join(TRASH_FOLDER);
     let mut entry_name = admin_name.to_os_string();
@@ -544,4 +552,24 @@ fn format_idle(seconds: u64) -> String {
         .find(|(unit_seconds, _)| seconds >= *unit_seconds)
         .map_or((seconds, "second"), |(unit_seconds, unit)| (seconds / unit_seconds, unit));
     format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_setting_turns_auto_close_off_and_true_turns_it_on() -> Result<(), Box<dyn std::error::Error>> {
+        let repo = std::env::temp_dir().join(format!("wf-test-auto-close-default-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        create_dir_all(&repo)?;
+        assert!(Command::new("git").current_dir(&repo).args(["init", "-q"]).status()?.success());
+        let unset = limit(&repo);
+        assert!(Command::new("git").current_dir(&repo).args(["config", "wf.autoClose", "true"]).status()?.success());
+        let on = limit(&repo);
+        std::fs::remove_dir_all(&repo)?;
+        assert!(matches!(unset, Ok(None)));
+        assert!(matches!(on, Ok(Some(limit)) if limit == DEFAULT_LIMIT));
+        Ok(())
+    }
 }

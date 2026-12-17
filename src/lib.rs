@@ -858,6 +858,14 @@ impl Worktree {
         is_held && matches!(self.checkpoint(no_hooks), Ok(None))
     }
 
+    pub fn first_with_uncommitted_work(&self) -> Result<Option<PathBuf>, WorktreeErr> {
+        let (repositories, _) = self.nested_repositories()?;
+        for repo in std::iter::once(&self.path).chain(&repositories) {
+            if !git(repo, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() { return Ok(Some(repo.clone())) }
+        }
+        Ok(None)
+    }
+
     fn nested_repositories(&self) -> Result<(Vec<PathBuf>, Vec<PathBuf>), WorktreeErr> {
         let device = std::fs::metadata(&self.path).map_err(|e| WorktreeErr::Unreadable { path: self.path.clone(), source: e })?.dev();
         let mut repositories = Vec::new();

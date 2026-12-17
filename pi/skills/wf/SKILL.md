@@ -29,7 +29,7 @@ A single `subagent` run or a `tasks` call with `worktree: true` runs in a wf che
 - The checkout copies the uncommitted work of the repository. The git worktree of pi-subagents starts from a clean checkout.
 - `options.chain` launches and the `subagent_workflow` tool keep the git worktrees of pi-subagents. A call with `options.baseRef` or `options.machine` also keeps the behavior of pi-subagents, and pi-subagents refuses `worktree` with `options.machine`.
 - A `tasks` call where every item sets its own `cwd` keeps the behavior of pi-subagents: it may refuse the call or make its own git worktrees.
-- The checkout stays until you close it with `close` or wf closes it when idle. There is no automatic diff handoff: the child commits on its branch.
+- The checkout stays until you close it with `close`, or until auto-close removes it. Auto-close is on only when the user sets it, and it does not remove uncommitted work. There is no automatic diff handoff: the child commits on its branch.
 - If wf cannot make the checkout, the call is blocked. Create one with action `new`, then pass its path as `cwd` and set `worktree` to `false`.
 
 ## Close

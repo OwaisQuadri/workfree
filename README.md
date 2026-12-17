@@ -4,7 +4,7 @@
 
 A new worktree is a copy-on-write clone of your checkout, so it uses almost no disk until files change. In a test repository, `wf new` copied a 464 MB `target/` in 0.4 seconds, and the copy used 4 kB of new disk. The clone also has your built `target/` or `node_modules/`, so builds start warm. A new branch starts clean: `wf new` removes the copies of your uncommitted changes and untracked files from the new worktree and lists them. Your checkout keeps them. To keep the copies, use `wf new <branch> --keep-changes`.
 
-Worktrees that nobody uses get closed. When you run `wf` and a worktree has had no change for 3 days, `wf` saves the uncommitted work as a checkpoint commit and deletes the worktree. `wf close` does the same at once, and `wf status` shows the disk that the clones save and the disk that closes gave back. Agents use the same commands: the [Pi package](#pi-package) gives them a `wf` tool to make, open and close worktrees.
+`wf close` saves the uncommitted work as a checkpoint commit and deletes the worktree. If you turn on auto-close, `wf` also deletes worktrees that have had no change for 3 days and have no uncommitted work. `wf close` shows what it removed, and `wf status` shows the disk that the clones save and the disk that closes gave back. Agents use the same commands: the [Pi package](#pi-package) gives them a `wf` tool to make, open and close worktrees.
 
 Requires macOS with APFS, git 2.44 or newer, and Rust to build (the install script gets Rust if it is missing).
 
@@ -54,17 +54,20 @@ ON DISK counts blocks that a worktree shares with the main checkout once, on the
 git config wf.worktreeDir .claude/worktrees
 ```
 
-When you run a `wf` command, wf also closes worktrees in `<repo>.worktrees/` that nothing has changed for 3 days. It makes a checkpoint, the same as `wf close`. This check runs after the command. It checks the repository of the current folder and each repository where you ran `wf` before. It checks each repository at most once an hour and uses the limit of that repository. wf skips a worktree that a running process uses, such as a shell or dev server. That process has its current folder, a file open for writing, or an open folder in the worktree. It also skips a worktree with submodules; close that one with `wf close`. Your next `wf` command shows what closed:
-
-```text
-wf: auto-closed feat (checkpoint 9b52eec) · 1.21 GB removed, 12.3 MB of disk freed (1.20 GB was shared with other checkouts by copy-on-write) · idle 4 days
-```
-
-Change the limit, or turn it off, for one repository:
+Auto-close is off by default. To turn it on for one repository, set `wf.autoClose` to `true` (3 days) or to a duration:
 
 ```zsh
 git config wf.autoClose 12h
 ```
+
+When auto-close is on and you run a `wf` command, wf also closes the worktrees in the worktree folder that nothing has changed for the limit. Auto-close never commits your work: it skips a worktree with uncommitted changes or untracked files, and your next `wf` command reports it. Commit that work, or close the worktree with `wf close`. This check runs after the command. It checks the repository of the current folder and each repository where you ran `wf` before. It checks each repository at most once an hour and uses the limit of that repository. wf skips a worktree that a running process uses, such as a shell or dev server. That process has its current folder, a file open for writing, or an open folder in the worktree. It also skips a worktree with submodules; close that one with `wf close`. Your next `wf` command shows what closed and what it skipped:
+
+```text
+wf: auto-closed feat · 1.21 GB removed, 12.3 MB of disk freed (1.20 GB was shared with other checkouts by copy-on-write) · idle 4 days
+wf: auto-close skipped fix: ~/code/app.worktrees/fix has uncommitted changes; auto-close never commits them. Commit them, or close it with wf close
+```
+
+To turn it off again:
 
 ```zsh
 git config wf.autoClose false
