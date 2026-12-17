@@ -1157,6 +1157,9 @@ fn discard_changes(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
     if git(checkout, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
         git(checkout, &["reset", "-q", "--hard", "HEAD"])?;
     }
+    for path in &changed {
+        make_dirs_owner_writable(&checkout.join(path));
+    }
     git(checkout, &["clean", "-q", "-ffd"])?;
     let left = changed_paths(checkout)?;
     Ok(changed.into_iter().filter(|path| !left.contains(path)).collect())

@@ -117,6 +117,24 @@ fn new_branch_starts_clean_without_source_changes_but_keeps_ignored_build_files(
 }
 
 #[test]
+fn new_branch_removes_copy_of_read_only_untracked_folder() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new("read-only-untracked")?;
+    let pkg = s.repo.join("gocache/pkg");
+    std::fs::create_dir_all(&pkg)?;
+    std::fs::write(pkg.join("f"), "cached\n")?;
+    std::fs::set_permissions(pkg.join("f"), std::fs::Permissions::from_mode(0o444))?;
+    std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o555))?;
+    s.wf_ok(&s.repo, &["new", "feat"])?;
+    let wt = s.root.join("repo.worktrees/feat");
+    assert_eq!(git(&wt, &["status", "--porcelain"])?, "");
+    assert!(!wt.join("gocache").exists());
+    assert!(pkg.join("f").is_file());
+    assert_eq!(std::fs::metadata(&pkg)?.permissions().mode() & 0o777, 0o555);
+    Ok(())
+}
+
+#[test]
 fn keep_changes_keeps_source_changes_in_new_branch() -> TestResult {
     let s = Scratch::new("keep-changes")?;
     let source_status = dirty(&s)?;
