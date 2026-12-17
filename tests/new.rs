@@ -182,3 +182,12 @@ fn from_is_refused_for_existing_branch_and_for_a_value_that_is_not_a_commit() ->
     assert!(git(&s.repo, &["rev-parse", "--verify", "-q", "refs/heads/fix"]).is_err());
     Ok(())
 }
+
+#[test]
+fn relative_worktree_dir_with_parent_folders_prints_plain_path() -> TestResult {
+    let s = Scratch::new("worktree-dir-parent")?;
+    git(&s.repo, &["config", "wf.worktreeDir", "../x/../elsewhere"])?;
+    let out = s.wf_ok(&s.repo, &["new", "feat"])?;
+    assert_eq!(String::from_utf8(out.stdout)?.trim_end(), "~/elsewhere/feat");
+    Ok(())
+}

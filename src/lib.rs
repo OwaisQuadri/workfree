@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::{RecvTimeoutError, Sender}}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Component, Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::{RecvTimeoutError, Sender}}, time::{Duration, Instant}};
 
 mod wf_ignore;
 
@@ -509,7 +509,15 @@ impl Worktree {
         if let Ok(configured) = git(&self.path, &["config", "--type=path", "--get", "wf.worktreeDir"])
             && !configured.trim_ascii_end().is_empty()
         {
-            return Some(self.path.join(OsStr::from_bytes(configured.trim_ascii_end())))
+            let mut folder = PathBuf::new();
+            for component in self.path.join(OsStr::from_bytes(configured.trim_ascii_end())).components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir if matches!(folder.components().next_back(), Some(Component::Normal(_))) => { folder.pop(); }
+                    component => folder.push(component),
+                }
+            }
+            return Some(folder)
         }
         let repo = self.path.file_name()?.to_string_lossy();
         Some(self.path.parent()?.join(format!("{repo}.worktrees")))
