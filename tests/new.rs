@@ -289,6 +289,20 @@ fn from_is_refused_for_existing_branch_and_for_a_value_that_is_not_a_commit() ->
 }
 
 #[test]
+fn failed_new_removes_every_worktree_dir_folder_it_created() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new("failed-new-deep")?;
+    git(&s.repo, &["config", "wf.worktreeDir", "../deep/x/y"])?;
+    std::fs::create_dir(s.root.join("deep"))?;
+    std::fs::write(s.repo.join("unreadable"), "secret\n")?;
+    std::fs::set_permissions(s.repo.join("unreadable"), std::fs::Permissions::from_mode(0o000))?;
+    assert!(!s.wf(&s.repo, &["new", "bad"])?.status.success());
+    assert_eq!(std::fs::read_dir(s.root.join("deep"))?.count(), 0);
+    assert!(git(&s.repo, &["rev-parse", "--verify", "-q", "refs/heads/bad"]).is_err());
+    Ok(())
+}
+
+#[test]
 fn relative_worktree_dir_with_parent_folders_prints_plain_path() -> TestResult {
     let s = Scratch::new("worktree-dir-parent")?;
     git(&s.repo, &["config", "wf.worktreeDir", "../x/../elsewhere"])?;

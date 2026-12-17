@@ -537,7 +537,7 @@ impl Worktree {
             let commit = git(&self.path, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{from}^{{commit}}")]).map_err(|_| WorktreeErr::FromNotCommit(from.to_owned()))?;
             String::from_utf8(commit).map(|commit| commit.trim_end().to_owned()).map_err(|_| WorktreeErr::DecodeError)
         }).transpose()?;
-        let is_parent_new = target.parent().is_some_and(|parent| std::fs::symlink_metadata(parent).is_err());
+        let first_new_folder = target.ancestors().skip(1).take_while(|folder| std::fs::symlink_metadata(folder).is_err()).last().map(Path::to_path_buf);
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.path).args(["worktree", "add", "--no-checkout"]);
         match (is_existing_branch, from_commit) {
@@ -563,8 +563,10 @@ impl Worktree {
                 if std::fs::symlink_metadata(target).is_ok() {
                     let _ = std::fs::remove_dir_all(target);
                 }
-                if is_parent_new && let Some(parent) = target.parent() {
-                    let _ = std::fs::remove_dir(parent);
+                if let Some(first_new_folder) = first_new_folder {
+                    for folder in target.ancestors().skip(1) {
+                        if std::fs::remove_dir(folder).is_err() || folder == first_new_folder { break }
+                    }
                 }
                 if !is_existing_branch {
                     let _ = Command::new("git").current_dir(&self.path).args(["branch", "-D", branch]).output();
