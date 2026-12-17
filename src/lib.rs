@@ -549,6 +549,7 @@ impl Worktree {
         }
         let filled = if is_existing_branch || from.is_some() { self.check_out_branch(target, wts) } else { self.replicate(target, wts) };
         let filled = filled.and_then(|is_cloned| {
+            self.remove_empty_worktree_folders(target, wts);
             let discarded = if is_existing_branch || is_keeping_changes { Vec::new() } else { discard_changes(target)? };
             Ok((is_cloned, discarded))
         });
@@ -1000,6 +1001,16 @@ impl Worktree {
         let commit = git(&self.path, &without_hooks(no_hooks, &commit_tree))?;
         let commit = String::from_utf8(commit).map_err(|_| WorktreeErr::DecodeError)?;
         Ok(Some(Checkpoint { commit: commit.trim_end().to_owned(), head: head.map(str::to_owned) }))
+    }
+
+    fn remove_empty_worktree_folders(&self, target: &Path, wts: &[Worktree]) {
+        let mut nested = self.nested(wts);
+        nested.push(target);
+        for relative in nested.iter().filter_map(|path| path.strip_prefix(&self.path).ok()) {
+            for folder in relative.ancestors().skip(1).take_while(|folder| !folder.as_os_str().is_empty()) {
+                if std::fs::remove_dir(target.join(folder)).is_err() { break }
+            }
+        }
     }
 
     fn nested<'a>(&self, wts: &'a [Worktree]) -> Vec<&'a Path> {

@@ -59,7 +59,9 @@ fn configured_worktree_dir_holds_new_worktree_that_list_open_and_close_find() ->
     let wt = s.repo.join(".claude/worktrees/feat");
     s.wf_ok(&s.repo, &["new", "feat"])?;
     assert!(wt.join("tracked.txt").is_file());
-    assert!(!wt.join(".claude/worktrees/feat").exists());
+    assert!(!wt.join(".claude").exists());
+    s.wf_ok(&s.repo, &["new", "fix", "--from", "main"])?;
+    assert!(!s.repo.join(".claude/worktrees/fix/.claude").exists());
     assert!(!s.root.join("repo.worktrees").exists());
     let listed = String::from_utf8(s.wf_ok(&s.repo, &["list"])?.stdout)?;
     assert!(listed.contains("repo/.claude/worktrees/feat"), "{listed}");
