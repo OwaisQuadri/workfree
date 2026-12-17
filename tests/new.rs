@@ -69,3 +69,17 @@ fn configured_worktree_dir_holds_new_worktree_that_list_open_and_close_find() ->
     assert!(!wt.exists());
     Ok(())
 }
+
+#[test]
+fn from_starts_new_branch_at_given_commit_instead_of_current_checkout() -> TestResult {
+    let s = Scratch::new("from")?;
+    let first = git(&s.repo, &["rev-parse", "HEAD"])?;
+    std::fs::write(s.repo.join("tracked.txt"), "two\n")?;
+    git(&s.repo, &["commit", "-q", "-am", "second"])?;
+    s.wf_ok(&s.repo, &["new", "feat", "--from", first.trim_end()])?;
+    let wt = s.root.join("repo.worktrees/feat");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"])?, first);
+    assert_eq!(std::fs::read_to_string(wt.join("tracked.txt"))?, "one\n");
+    assert_eq!(git(&wt, &["status", "--porcelain"])?, "");
+    Ok(())
+}

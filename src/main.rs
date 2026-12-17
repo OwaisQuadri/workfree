@@ -301,7 +301,7 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::New { name, is_opening } => {
+        Command::New { name, is_opening, from } => {
             let created = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| {
@@ -312,7 +312,7 @@ fn main() -> ExitCode {
                             Err(e) => eprintln!("wf: could not write .wf-ignore: {e}"),
                         }
                     }
-                    Worktree::create(&cwd, name.as_deref())
+                    Worktree::create(&cwd, name.as_deref(), from.as_deref())
                 });
             match created {
                 Ok((wt, is_cloned)) => {

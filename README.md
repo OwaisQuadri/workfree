@@ -42,6 +42,7 @@ ON DISK counts blocks that a worktree shares with the main checkout once, on the
 `wf close` commits your changes as `wf: checkpoint` on the branch, removes the worktree and takes you back to the main checkout.
 
 - `wf open feat` goes to an existing worktree.
+- `wf new feat --from origin/main` starts the new branch at `origin/main` instead of the current checkout.
 - `wf status` shows the disk that copy-on-write saves now and the disk that closed worktrees gave back.
 - `wf close --force` deletes the worktree without a checkpoint. You lose uncommitted work.
 - `wf close --offload` pushes the branch to its remote, then deletes the local branch.
