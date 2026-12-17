@@ -13,7 +13,7 @@ description: Use when a task needs a separate git checkout, such as parallel wor
 Otherwise, work in the current checkout.
 
 ## Use
-- Create: wf tool, action `new`, `name` = branch name. Omit `name` to get a generated `wf/<id>` branch. The name of an existing branch checks out that branch.
+- Create: wf tool, action `new`, `name` = branch name. Omit `name` to get a generated `wf/<id>` branch. The name of an existing branch checks out that branch. A new branch starts clean, without the uncommitted work of the current checkout.
 - Open an existing worktree again: action `open`, `name` = branch or folder name.
 - To see all worktrees and their sizes, run `wf list` in bash. To see the space saved, run `wf status` in bash.
 
@@ -29,13 +29,13 @@ A single `subagent` run or a `tasks` call with `worktree: true` runs in a wf che
 - The checkout copies the uncommitted work of the repository. The git worktree of pi-subagents starts from a clean checkout.
 - `options.chain` launches and the `subagent_workflow` tool keep the git worktrees of pi-subagents. A call with `options.baseRef` or `options.machine` also keeps the behavior of pi-subagents, and pi-subagents refuses `worktree` with `options.machine`.
 - A `tasks` call where every item sets its own `cwd` keeps the behavior of pi-subagents: it may refuse the call or make its own git worktrees.
-- The checkout stays until you close it with `close` or wf closes it when idle. There is no automatic diff handoff: the child commits on its branch.
+- The checkout stays until you close it with `close`, or until auto-close removes it. Auto-close is on only when the user sets it, and it does not remove uncommitted work. There is no automatic diff handoff: the child commits on its branch.
 - If wf cannot make the checkout, the call is blocked. Create one with action `new`, then pass its path as `cwd` and set `worktree` to `false`.
 
 ## Close
 - Action `close`, with `name`. wf commits uncommitted work as a checkpoint commit, then removes the checkout.
 - `offload: true` also pushes the branch to its remote, so the work becomes visible there. Then it deletes the local branch.
 - Set `offload` when you finished the work or pushed it for review, and you do not need the local copy. A close without `offload` keeps the branch locally.
-- `force` deletes uncommitted work. A worktree that this session created closes without a question. Any other worktree needs the user's approval. Use `force` only when nobody needs the uncommitted work.
-- Close only the worktrees that you created in this task, or that the user names.
+- `force` deletes uncommitted work. You can close any worktree with `force` without a question. Use `force` only when you can give a reason, for example: the work is in a commit, or the work is not necessary.
+- In your report, give each worktree that you closed and the reason.
 - The tool refuses to close the worktree that this session runs in.

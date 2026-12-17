@@ -34,7 +34,11 @@ pub enum Command {
         name: Option<String>,
         /// Open the new Worktree
         #[arg(short = 'o', long = "open")]
-        is_opening: bool
+        is_opening: bool,
+        #[arg(long = "from", value_name = "REF", help = "start the new branch at this commit, branch or tag, for example origin/main (default: the current checkout)")]
+        from: Option<String>,
+        #[arg(long = "keep-changes", help = "keep the copies of uncommitted changes and untracked files in a new branch (default: the new branch starts clean)")]
+        is_keeping_changes: bool
     },
     #[command(about = "Create an automated checkpoint in git, remove the worktree, and return to the main checkout")]
     Close {

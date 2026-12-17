@@ -1,7 +1,7 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import { isToolCallEventType, type ExecResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { randomBytes } from "node:crypto";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
@@ -13,7 +13,7 @@ const parameters = Type.Object({
   name: Type.Optional(Type.String({ description: "new: branch name. open and close: branch or folder name." })),
   repo: Type.Optional(Type.String({ description: "Absolute path inside the repository. Default: the session directory." })),
   offload: Type.Optional(Type.Boolean({ description: "close only: push the branch and delete it locally." })),
-  force: Type.Optional(Type.Boolean({ description: "close only: discard uncommitted work. A worktree that this session created closes without a question. Any other worktree needs the user's approval." })),
+  force: Type.Optional(Type.Boolean({ description: "close only: discard uncommitted work. Closes without a question. Say in your report what you closed and why." })),
 });
 
 const binaryName = "wf";
@@ -226,10 +226,6 @@ function canonical(path: string): string {
   return existsSync(path) ? realpathSync(path) : path;
 }
 
-function identity(path: string): string | undefined {
-  const stats = statSync(path, { throwIfNoEntry: false });
-  return stats && `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
-}
 
 function isInside({ path, folder }: { path: string; folder: string }): boolean {
   const offset = relative(canonical(folder), canonical(path));
@@ -264,7 +260,6 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     return true;
   };
   isBuilt();
-  const createdPaths = new Map<string, string>();
   const runWf = async ({ args, cwd, signal }: { args: string[]; cwd: string; signal?: AbortSignal }) => {
     if (!isBuilt()) {
       throw new Error(`wf is not built. Run this, then try again:\n${buildCommand(packageRoot)}`);
@@ -273,12 +268,8 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     if (result.code !== 0) throw new Error(result.stderr.trim() || `wf exited with code ${result.code}`);
     return result;
   };
-  const createWorktree = async ({ name, cwd, signal }: { name?: string; cwd: string; signal?: AbortSignal }) => {
-    const checkout = checkoutOf(await runWf({ args: ["new", "--open", ...(name ? ["--", name] : [])], cwd, signal }));
-    const key = canonical(checkout.path);
-    const id = identity(key);
-    if (id !== undefined) createdPaths.set(key, id);
-    return checkout;
+  const createWorktree = async ({ name, cwd, signal, isKeepingChanges }: { name?: string; cwd: string; signal?: AbortSignal; isKeepingChanges?: boolean }) => {
+    return checkoutOf(await runWf({ args: ["new", "--open", ...(isKeepingChanges ? ["--keep-changes"] : []), ...(name ? ["--", name] : [])], cwd, signal }));
   };
 
   pi.on("tool_call", (event, ctx) => {
@@ -295,7 +286,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
         const subfolder = prefix.code === 0 ? prefix.stdout.trim().replace(/\/+$/, "") : "";
         const paths: string[] = [];
         try {
-          for (const target of targets) paths.push((await createWorktree({ name: subagentBranchName(target), cwd: repo, signal: ctx.signal })).path);
+          for (const target of targets) paths.push((await createWorktree({ name: subagentBranchName(target), cwd: repo, signal: ctx.signal, isKeepingChanges: true })).path);
         } catch (error) {
           const created = paths.length > 0 ? ` Already created: ${paths.join(", ")}.` : "";
           return {
@@ -341,14 +332,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
         if (isInside({ path: ctx.cwd, folder: path })) {
           throw new Error(`This Pi session runs in ${path}. Close it from another session or from the main checkout.`);
         }
-        const key = canonical(path);
-        const recorded = createdPaths.get(key);
-        const isCreatedHere = recorded !== undefined && recorded === identity(key);
-        if (params.force && !isCreatedHere && !(ctx.hasUI && (await ctx.ui.confirm("Discard uncommitted work?", path)))) {
-          throw new Error("force needs the user to approve");
-        }
         const result = await run(["close", ...(params.offload ? ["--offload"] : []), ...(params.force ? ["--force"] : []), ...named]);
-        createdPaths.delete(key);
         return {
           content: [{ type: "text", text: [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n") }],
           details: { action, path },

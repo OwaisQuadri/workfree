@@ -7,7 +7,7 @@ use shell_hook::{Shell, ShellHookErr};
 use std::process::ExitCode;
 use std::{collections::HashSet, error::Error, io::IsTerminal, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ Closed, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, WorktreeStorage, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
+use workfree_rust::{ Closed, Created, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, WorktreeStorage, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
 
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -36,9 +36,8 @@ fn format_bytes(bytes: u64) -> String {
 fn format_path(path: &Path) -> String {
     if
         let Some(home_dir) = std::env::home_dir() &&
-        path.starts_with(&home_dir) 
+        let Ok(tilde_home_path) = path.strip_prefix(&home_dir)
     {
-        let tilde_home_path = path.trim_prefix(home_dir);
         let joined_path = Path::new("~/").join(tilde_home_path);
         format!("{}", joined_path.display())
     } else {
@@ -77,7 +76,13 @@ fn describe_close(name: &str, closed: &Closed) -> String {
         Some(Offload::Deleted { remote, is_pushed: false }) => format!(" · already on {}", remote.display()),
         _ => String::new(),
     };
-    let reclaimed = closed.storage.map(|storage| format!(" · {} reclaimed", format_bytes(storage.private.saturating_add_signed(closed.objects_freed)))).unwrap_or_default();
+    let reclaimed = closed.storage.map(|storage| {
+        let mut freed = format!(" · {} removed, {} of disk freed", format_bytes(storage.allocated), format_bytes(storage.private.saturating_add_signed(closed.objects_freed)));
+        if closed.objects_freed < 0 && (closed.checkpoint.is_some() || !closed.nested_checkpoints.is_empty()) {
+            freed.push_str(&format!(", {} kept in the repository by the checkpoint", format_bytes(closed.objects_freed.unsigned_abs())));
+        }
+        if storage.storage_saved() == 0 { freed } else { format!("{freed} ({} was shared with other checkouts by copy-on-write)", format_bytes(storage.storage_saved())) }
+    }).unwrap_or_default();
     format!("{name}{saved}{offloaded}{reclaimed}")
 }
 
@@ -302,7 +307,7 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::New { name, is_opening } => {
+        Command::New { name, is_opening, from, is_keeping_changes } => {
             let created = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| {
@@ -313,11 +318,20 @@ fn main() -> ExitCode {
                             Err(e) => eprintln!("wf: could not write .wf-ignore: {e}"),
                         }
                     }
-                    Worktree::create(&cwd, name.as_deref())
+                    Worktree::create(&cwd, name.as_deref(), from.as_deref(), *is_keeping_changes)
                 });
             match created {
-                Ok((wt, is_cloned)) => {
+                Ok(Created { worktree: wt, is_cloned, discarded }) => {
                     auto_close::mark_active(&wt.path);
+                    if !discarded.is_empty() {
+                        eprintln!("wf: the new branch starts clean; removed copies of {} uncommitted change{s} or untracked file{s} (the source checkout keeps them; --keep-changes keeps the copies):", discarded.len(), s = if discarded.len() == 1 { "" } else { "s" });
+                        for path in discarded.iter().take(10) {
+                            eprintln!("wf:   {path}");
+                        }
+                        if discarded.len() > 10 {
+                            eprintln!("wf:   and {} more", discarded.len() - 10);
+                        }
+                    }
                     if let Ok(wts) = Worktree::list(Some(&wt.path)) {
                         remember(&wts);
                     }

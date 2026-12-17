@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::{RecvTimeoutError, Sender}}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, ffi::{CString, OsStr, OsString}, fs::create_dir_all, io::{Read, Seek, SeekFrom, Write}, os::unix::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::{Component, Path, PathBuf}, process::{Command, Output, Stdio}, sync::{atomic::{AtomicUsize, Ordering}, mpsc::{RecvTimeoutError, Sender}}, time::{Duration, Instant}};
 
 mod wf_ignore;
 
@@ -23,6 +23,12 @@ pub struct Worktree {
     pub branch: Option<String>,
     is_main: bool,
     is_locked: bool,
+}
+
+pub struct Created {
+    pub worktree: Worktree,
+    pub is_cloned: bool,
+    pub discarded: Vec<String>,
 }
 
 pub struct Closed {
@@ -257,11 +263,11 @@ impl Worktree {
         Self { path, branch, is_main, is_locked }
     }
 
-    pub fn storage_used(&self) -> Result<WorktreeStorage, WorktreeErr> { 
+    pub fn storage_used(&self, nested: &[&Path]) -> Result<WorktreeStorage, WorktreeErr> {
         let mut wt_storage = WorktreeStorage::new(0, 0);
         let mut skip: HashSet<(u64, u64)> = HashSet::new();
 
-        fn walk_macos(dir: &Path, usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>, buf: &mut [u8]) -> Result<(), WorktreeErr> {
+        fn walk_macos(dir: &Path, nested: &[&Path], usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>, buf: &mut [u8]) -> Result<(), WorktreeErr> {
 
 
             trait ReadableFromBuffer {
@@ -380,14 +386,14 @@ impl Worktree {
                     }
                 }
             }
-            for subdir in subdirs {
-                walk_macos(&subdir, usage, skip, buf)?;
+            for subdir in subdirs.iter().filter(|subdir| !nested.contains(&subdir.as_path())) {
+                walk_macos(subdir, nested, usage, skip, buf)?;
             }
             Ok(())
         }
 
         let mut buf = vec![0u8; 64 * 1024];
-        walk_macos(&self.path, &mut wt_storage, &mut skip, &mut buf)?;
+        walk_macos(&self.path, nested, &mut wt_storage, &mut skip, &mut buf)?;
         Ok(wt_storage)
     }
 
@@ -424,7 +430,7 @@ impl Worktree {
             .or_else(|| existing().find(|wt| wt.path.file_name().is_some_and(|name| name == id)))
     }
 
-    pub fn create(dir: &Path, name: Option<&str>) -> Result<(Worktree, bool), WorktreeErr> {
+    pub fn create(dir: &Path, name: Option<&str>, from: Option<&str>, is_keeping_changes: bool) -> Result<Created, WorktreeErr> {
         let wts = Worktree::list(Some(dir))?;
         let main = wts.iter().find(|wt| wt.is_main()).ok_or(WorktreeErr::NotGitRepo)?;
         if let Some(name) = name
@@ -434,7 +440,7 @@ impl Worktree {
         }
         let source = Worktree::copy_source(&wts, dir).ok_or(WorktreeErr::NotGitRepo)?;
         let (branch, target) = main.new_location(name)?;
-        source.add(&branch, &target, &wts)
+        source.add(&branch, &target, &wts, from, is_keeping_changes)
     }
 
     pub fn list(path: Option<&Path>) -> Result<Vec<Worktree>, WorktreeErr> {
@@ -500,11 +506,25 @@ impl Worktree {
     }
 
     pub fn worktrees_folder(&self) -> Option<PathBuf> {
+        if let Ok(configured) = git(&self.path, &["config", "--type=path", "--get", "wf.worktreeDir"])
+            && !configured.trim_ascii_end().is_empty()
+        {
+            let mut folder = PathBuf::new();
+            for component in self.path.join(OsStr::from_bytes(configured.trim_ascii_end())).components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir if matches!(folder.components().next_back(), Some(Component::Normal(_))) => { folder.pop(); }
+                    Component::ParentDir if matches!(folder.components().next_back(), Some(Component::RootDir)) => {}
+                    component => folder.push(component),
+                }
+            }
+            return Some(folder)
+        }
         let repo = self.path.file_name()?.to_string_lossy();
         Some(self.path.parent()?.join(format!("{repo}.worktrees")))
     }
 
-    pub fn add(&self, branch: &str, target: &Path, wts: &[Worktree]) -> Result<(Worktree, bool), WorktreeErr> {
+    pub fn add(&self, branch: &str, target: &Path, wts: &[Worktree], from: Option<&str>, is_keeping_changes: bool) -> Result<Created, WorktreeErr> {
         let is_existing_branch = Command::new("git")
             .current_dir(&self.path)
             .args(["show-ref", "--verify", "--quiet"])
@@ -512,25 +532,41 @@ impl Worktree {
             .status()
             .map_err(|_| WorktreeErr::GitError)?
             .success();
+        if is_existing_branch && from.is_some() { return Err(WorktreeErr::FromExistingBranch(branch.to_owned())) }
+        let from_commit = from.map(|from| {
+            let commit = git(&self.path, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{from}^{{commit}}")]).map_err(|_| WorktreeErr::FromNotCommit(from.to_owned()))?;
+            String::from_utf8(commit).map(|commit| commit.trim_end().to_owned()).map_err(|_| WorktreeErr::DecodeError)
+        }).transpose()?;
+        let first_new_folder = target.ancestors().skip(1).take_while(|folder| std::fs::symlink_metadata(folder).is_err()).last().map(Path::to_path_buf);
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.path).args(["worktree", "add", "--no-checkout"]);
-        if is_existing_branch {
-            cmd.arg(target).arg(branch);
-        } else {
-            cmd.arg("-b").arg(branch).arg(target);
+        match (is_existing_branch, from_commit) {
+            (true, _) => { cmd.arg(target).arg(branch); }
+            (false, Some(from)) => { cmd.args(["--no-track", "-b", branch]).arg(target).arg(from); }
+            (false, None) => { cmd.arg("-b").arg(branch).arg(target); }
         }
         let out = cmd.output().map_err(|_| WorktreeErr::GitError)?;
         if !out.status.success() {
             return Err(WorktreeErr::GitFailed(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
         }
-        let filled = if is_existing_branch { self.check_out_branch(target, wts) } else { self.replicate(target, wts) };
+        let filled = if is_existing_branch || from.is_some() { self.check_out_branch(target, wts) } else { self.replicate(target, wts) };
+        let filled = filled.and_then(|is_cloned| {
+            self.remove_empty_worktree_folders(target, wts);
+            let discarded = if is_existing_branch || is_keeping_changes { Vec::new() } else { discard_changes(target)? };
+            Ok((is_cloned, discarded))
+        });
         match filled {
-            Ok(is_cloned) => Ok((Worktree::new(target.to_path_buf(), Some(branch.to_owned()), false, false), is_cloned)),
+            Ok((is_cloned, discarded)) => Ok(Created { worktree: Worktree::new(target.to_path_buf(), Some(branch.to_owned()), false, false), is_cloned, discarded }),
             Err(e) => {
                 make_dirs_owner_writable(target);
                 let _ = Command::new("git").current_dir(&self.path).args(["worktree", "remove", "--force"]).arg(target).output();
                 if std::fs::symlink_metadata(target).is_ok() {
                     let _ = std::fs::remove_dir_all(target);
+                }
+                if let Some(first_new_folder) = first_new_folder {
+                    for folder in target.ancestors().skip(1) {
+                        if std::fs::remove_dir(folder).is_err() || folder == first_new_folder { break }
+                    }
                 }
                 if !is_existing_branch {
                     let _ = Command::new("git").current_dir(&self.path).args(["branch", "-D", branch]).output();
@@ -642,7 +678,7 @@ impl Worktree {
     }
 
     fn finish_close(&self, prepared: PreparedClose<'_>, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
-        let storage = self.storage_used().ok();
+        let storage = self.storage_used(&[]).ok();
         self.remove(prepared.main).map_err(|e| match &prepared.checkpoint {
             Some(sha) => WorktreeErr::RemoveAfterCheckpoint { sha: sha.clone(), source: Box::new(e) },
             None => e,
@@ -842,6 +878,14 @@ impl Worktree {
         is_held && matches!(self.checkpoint(no_hooks), Ok(None))
     }
 
+    pub fn first_with_uncommitted_work(&self) -> Result<Option<PathBuf>, WorktreeErr> {
+        let (repositories, _) = self.nested_repositories()?;
+        for repo in std::iter::once(&self.path).chain(&repositories) {
+            if !git(repo, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() { return Ok(Some(repo.clone())) }
+        }
+        Ok(None)
+    }
+
     fn nested_repositories(&self) -> Result<(Vec<PathBuf>, Vec<PathBuf>), WorktreeErr> {
         let device = std::fs::metadata(&self.path).map_err(|e| WorktreeErr::Unreadable { path: self.path.clone(), source: e })?.dev();
         let mut repositories = Vec::new();
@@ -966,6 +1010,16 @@ impl Worktree {
         Ok(Some(Checkpoint { commit: commit.trim_end().to_owned(), head: head.map(str::to_owned) }))
     }
 
+    fn remove_empty_worktree_folders(&self, target: &Path, wts: &[Worktree]) {
+        let mut nested = self.nested(wts);
+        nested.push(target);
+        for relative in nested.iter().filter_map(|path| path.strip_prefix(&self.path).ok()) {
+            for folder in relative.ancestors().skip(1).take_while(|folder| !folder.as_os_str().is_empty()) {
+                if std::fs::remove_dir(target.join(folder)).is_err() { break }
+            }
+        }
+    }
+
     fn nested<'a>(&self, wts: &'a [Worktree]) -> Vec<&'a Path> {
         wts.iter()
             .map(|wt| wt.path.as_path())
@@ -982,6 +1036,7 @@ impl Worktree {
             .collect();
         let submodule_sources: Vec<PathBuf> = submodules.iter().map(|rel| self.path.join(rel)).collect();
         let mut nested = self.nested(wts);
+        nested.push(target);
         nested.extend(submodule_sources.iter().map(PathBuf::as_path));
         let mut is_cloned = true;
         replicate_dir(&self.path, target, &wf_ignore, &nested, true, &mut is_cloned)?;
@@ -1005,7 +1060,8 @@ impl Worktree {
 
     fn check_out_branch(&self, target: &Path, wts: &[Worktree]) -> Result<bool, WorktreeErr> {
         let wf_ignore = WfIgnore::load(&self.path)?;
-        let nested = self.nested(wts);
+        let mut nested = self.nested(wts);
+        nested.push(target);
         git(target, &["read-tree", "HEAD"])?;
         git(target, &["read-tree", "-m", "-u", "HEAD"])?;
         let target_index = git(target, &["ls-files", "-s", "-v", "-z"])?;
@@ -1091,6 +1147,27 @@ impl Worktree {
         }
         Ok(is_cloned)
     }
+}
+
+fn changed_paths(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
+    let status = git(checkout, &["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"])?;
+    Ok(status.split(|b| *b == 0)
+        .filter_map(|entry| entry.get(3..))
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+fn discard_changes(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
+    let changed = changed_paths(checkout)?;
+    if changed.is_empty() { return Ok(changed) }
+    make_dirs_owner_writable(checkout);
+    if git(checkout, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
+        git(checkout, &["reset", "-q", "--hard", "HEAD"])?;
+    }
+    git(checkout, &["clean", "-q", "-ffd"])?;
+    let left = changed_paths(checkout)?;
+    Ok(changed.into_iter().filter(|path| !left.contains(path)).collect())
 }
 
 fn replicate_dir(src_dir: &Path, dst_dir: &Path, wf_ignore: &WfIgnore, nested: &[&Path], is_root: bool, is_cloned: &mut bool) -> Result<(), WorktreeErr> {
@@ -1447,6 +1524,12 @@ pub enum WorktreeErr {
     #[error("{0} is already checked out at {path}", path = .1.display())]
     BranchCheckedOut(String, PathBuf),
 
+    #[error("branch {0} already exists; --from works only for a new branch")]
+    FromExistingBranch(String),
+
+    #[error("--from {0} is not a commit, branch or tag")]
+    FromNotCommit(String),
+
     #[error("git: {0}")]
     GitFailed(String),
 
@@ -1746,11 +1829,11 @@ pub fn volume_uuid(path: &Path) -> Option<uuid_t> {
     ])
 }
 
-fn measure_for_cache(w: &Worktree, read_cached_at: Option<SystemTime>) -> (Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>) {
+fn measure_for_cache(w: &Worktree, nested: &[&Path], read_cached_at: Option<SystemTime>) -> (Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>) {
     let event_id = unsafe {
         FSEventsGetCurrentEventId()
     };
-    let storage_result = w.storage_used();
+    let storage_result = w.storage_used(nested);
     let update = match (&storage_result, volume_uuid(&w.path)) {
         (Ok(storage), Some(uuid)) => Some(CacheUpdate {
             path: w.path.clone(),
@@ -1811,7 +1894,7 @@ pub fn measure_all(wts: &[Worktree], history_wait: Duration, progress: &(dyn Fn(
         progress(0, walk_count);
     }
     let walk = |w: &Worktree, read_cached_at: Option<SystemTime>| {
-        let (storage_result, update) = measure_for_cache(w, read_cached_at);
+        let (storage_result, update) = measure_for_cache(w, &w.nested(wts), read_cached_at);
         if let Ok(mut walked) = walked.lock() {
             *walked += 1;
             progress(*walked, walk_count);
@@ -1861,7 +1944,11 @@ pub fn refresh_cache(paths: &[PathBuf]) {
     let revalidated: Vec<(&PathBuf, (WorktreeStorageCacheEntry, FolderHistory))> = paths.iter().zip(revalidate_all(&cache, paths.iter(), Duration::MAX)).filter_map(|(p, checked)| Some((p, checked?))).collect();
     let updates: Vec<CacheUpdate> = map_with_walk_limit(&revalidated, |&(p, (cached, history))| match history {
         FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }),
-        FolderHistory::Untrusted | FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
+        FolderHistory::Untrusted | FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => {
+            let wts = Worktree::list(Some(p)).unwrap_or_default();
+            let w = Worktree::new(p.clone(), None, false, false);
+            measure_for_cache(&w, &w.nested(&wts), Some(cached.cached_at)).1
+        }
     }).into_iter().flatten().collect();
     if !updates.is_empty() {
         update_cache(|cache| updates.into_iter().for_each(|update| update.apply(cache)));
@@ -2020,7 +2107,7 @@ mod tests {
         git(&repo, &["update-index", "--split-index"])?;
         std::fs::write(repo.join("b"), "b")?;
         git(&repo, &["add", "b"])?;
-        let (wt, _) = Worktree::create(&repo, Some("f2"))?;
+        let wt = Worktree::create(&repo, Some("f2"), None, true)?.worktree;
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, git(&repo, &["status", "--porcelain"])?);
         Ok(remove_temp(&repo)?)
     }
@@ -2037,7 +2124,7 @@ mod tests {
         commit(&repo)?;
         git(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.to_string_lossy(), "sm"])?;
         commit(&repo)?;
-        let (wt, _) = Worktree::create(&repo, Some("f3"))?;
+        let wt = Worktree::create(&repo, Some("f3"), None, false)?.worktree;
         assert_eq!(std::fs::read_dir(wt.path.join("sm"))?.count(), 0);
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
         remove_temp(&sub)?;
@@ -2054,7 +2141,7 @@ mod tests {
         git(&repo, &["config", "user.email", "a@b"])?;
         git(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.to_string_lossy(), "sm"])?;
         commit(&repo)?;
-        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        let wt = Worktree::create(&repo, Some("feat"), None, false)?.worktree;
         Ok((sub, repo, wt.path))
     }
 
@@ -2136,7 +2223,7 @@ mod tests {
         git(&repo, &["add", "a"])?;
         git(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.to_string_lossy(), "d/sm"])?;
         commit(&repo)?;
-        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        let wt = Worktree::create(&repo, Some("feat"), None, false)?.worktree;
         let outside = repo.with_file_name("outside");
         create_dir_all(outside.join("sm"))?;
         std::fs::write(outside.join("sm/file"), "outside")?;
@@ -2161,7 +2248,7 @@ mod tests {
         commit(&repo)?;
         git(&repo, &["branch", "old"])?;
         git(&repo, &["sparse-checkout", "set", "x"])?;
-        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        let wt = Worktree::create(&repo, Some("old"), None, false)?.worktree;
         assert_eq!(git(&wt.path, &["ls-files", "-t"])?, b"H x/f\nS y/f\n");
         assert!(!wt.path.join("y").exists());
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
@@ -2177,7 +2264,7 @@ mod tests {
         git(&repo, &["branch", "old"])?;
         git(&repo, &["update-index", "--assume-unchanged", "a"])?;
         std::fs::write(repo.join("a"), "EDIT")?;
-        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        let wt = Worktree::create(&repo, Some("old"), None, false)?.worktree;
         assert_eq!(std::fs::read(wt.path.join("a"))?, b"a");
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
         Ok(remove_temp(&repo)?)
@@ -2198,7 +2285,7 @@ mod tests {
         git(&repo, &["add", "d/t"])?;
         commit(&repo)?;
         std::fs::write(repo.join("d/u"), "secret")?;
-        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        let wt = Worktree::create(&repo, Some("old"), None, false)?.worktree;
         assert!(!outside.join("u").exists());
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
         Ok(remove_temp(&repo)?)
@@ -2215,7 +2302,7 @@ mod tests {
         git(&repo, &["add", ".gitattributes"])?;
         commit(&repo)?;
         git(&repo, &["checkout", "-q", "-"])?;
-        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        let wt = Worktree::create(&repo, Some("old"), None, false)?.worktree;
         assert_eq!(std::fs::read(wt.path.join("a.txt"))?, b"l1\r\nl2\r\n");
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
         Ok(remove_temp(&repo)?)
@@ -2233,7 +2320,7 @@ mod tests {
         commit(&repo)?;
         git(&repo, &["checkout", "-q", "-"])?;
         std::fs::write(repo.join(".gitattributes"), "*.txt eol=crlf\n")?;
-        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        let wt = Worktree::create(&repo, Some("old"), None, false)?.worktree;
         assert_eq!(std::fs::read(wt.path.join("a.txt"))?, b"l1\r\nl2\r\n");
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
         Ok(remove_temp(&repo)?)
@@ -2250,7 +2337,7 @@ mod tests {
         commit(&repo)?;
         git(&repo, &["branch", "old"])?;
         git(&repo, &["checkout", "-q", "-b", "other"])?;
-        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        let wt = Worktree::create(&repo, Some("old"), None, false)?.worktree;
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b" M w.txt\n");
         Ok(remove_temp(&repo)?)
     }
@@ -2267,7 +2354,7 @@ mod tests {
         git(&repo, &["add", ".gitattributes"])?;
         commit(&repo)?;
         git(&repo, &["checkout", "-q", "-"])?;
-        let (wt, _) = Worktree::create(&repo, Some("old"))?;
+        let wt = Worktree::create(&repo, Some("old"), None, false)?.worktree;
         assert_eq!(std::fs::read(wt.path.join("a.txt"))?, b"l1\r\nl2\r\n");
         assert_eq!(git(&wt.path, &["status", "--porcelain"])?, b"");
         Ok(remove_temp(&repo)?)
@@ -2282,7 +2369,7 @@ mod tests {
         std::fs::write(repo.join(".gitignore"), "*.log\n")?;
         git(&repo, &["add", "."])?;
         commit(&repo)?;
-        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        let wt = Worktree::create(&repo, Some("feat"), None, false)?.worktree;
         std::fs::write(wt.path.join("a"), "edited")?;
         std::fs::write(wt.path.join("new"), "untracked")?;
         std::fs::write(wt.path.join("build.log"), "ignored")?;
@@ -2297,6 +2384,17 @@ mod tests {
         Ok(remove_temp(&repo)?)
     }
 
+    #[test]
+    fn worktree_dir_drops_parent_folders_past_the_root() -> TestResult {
+        let repo = temp_repo("worktree-dir-root")?;
+        let up = "../".repeat(repo.components().count() + 2);
+        git(&repo, &["config", "wf.worktreeDir", &format!("{up}wts")])?;
+        let folder = Worktree::new(repo.clone(), None, true, false).worktrees_folder();
+        remove_temp(&repo)?;
+        assert_eq!(folder, Some(PathBuf::from("/wts")));
+        Ok(())
+    }
+
     fn feat_worktree(name: &str) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
         let repo = temp_repo(name)?;
         git(&repo, &["config", "user.name", "a"])?;
@@ -2304,7 +2402,7 @@ mod tests {
         std::fs::write(repo.join("a"), "a")?;
         git(&repo, &["add", "."])?;
         commit(&repo)?;
-        let (wt, _) = Worktree::create(&repo, Some("feat"))?;
+        let wt = Worktree::create(&repo, Some("feat"), None, false)?.worktree;
         Ok((repo, wt.path))
     }
 
@@ -2318,12 +2416,12 @@ mod tests {
     fn close_returns_storage_measured_before_removal() -> TestResult {
         let (repo, checkpointed) = feat_worktree("close-storage")?;
         std::fs::write(checkpointed.join("new"), vec![1u8; 8192])?;
-        let (forced, _) = Worktree::create(&repo, Some("forced"))?;
+        let forced = Worktree::create(&repo, Some("forced"), None, false)?.worktree;
         std::fs::write(forced.path.join("new"), vec![1u8; 16384])?;
         for (path, is_forced) in [(checkpointed, false), (forced.path, true)] {
             let wts = Worktree::list(Some(&repo))?;
             let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
-            let before = wt.storage_used()?;
+            let before = wt.storage_used(&[])?;
             let closed = wt.close(&wts, is_forced, None)?;
             assert!(!path.exists());
             assert_eq!(closed.storage.map(|storage| (storage.allocated, storage.private)), Some((before.allocated, before.private)));
@@ -2341,7 +2439,7 @@ mod tests {
         let mut clone = std::fs::OpenOptions::new().write(true).open(root.join("wt/clone"))?;
         clone.write_all(&[9u8; 64 << 10])?;
         clone.sync_all()?;
-        let storage = Worktree::new(root.join("wt"), None, false, false).storage_used()?;
+        let storage = Worktree::new(root.join("wt"), None, false, false).storage_used(&[])?;
         std::fs::remove_dir_all(&root)?;
         assert_eq!((storage.allocated, storage.private, storage.storage_saved()), (1 << 20, 64 << 10, (1 << 20) - (64 << 10)));
         Ok(())
@@ -2745,7 +2843,7 @@ mod tests {
         std::fs::write(main_copy.join("n"), "n")?;
         git(&main_copy, &["add", "n"])?;
         commit(&main_copy)?;
-        let wt = Worktree::create(&repo, Some("feat"))?.0.path;
+        let wt = Worktree::create(&repo, Some("feat"), None, false)?.worktree.path;
         Ok((repo, main_copy, wt, PathBuf::from("vendor/x")))
     }
 
@@ -3100,7 +3198,7 @@ mod tests {
         for event in ["pre-receive", "update", "post-receive", "reference-transaction"] {
             git(&main_copy, &["config", "--add", "hook.wf.event", event])?;
         }
-        let wt = Worktree::create(&repo, Some("hooked"))?.0.path;
+        let wt = Worktree::create(&repo, Some("hooked"), None, false)?.worktree.path;
         std::fs::write(wt.join(&relative).join("n"), "edited")?;
         close(&repo, &wt, false)?;
         assert_eq!(git(&main_copy, &["show", "wf/checkpoint/hooked:n"])?, b"edited");
@@ -3351,13 +3449,13 @@ mod tests {
         }
         create_dir_all(repo.join("r2/locked"))?;
         std::fs::set_permissions(repo.join("r2/locked"), std::fs::Permissions::from_mode(0o000))?;
-        let created = Worktree::create(&repo, Some("bad"));
+        let created = Worktree::create(&repo, Some("bad"), None, false);
         std::fs::set_permissions(repo.join("r2/locked"), std::fs::Permissions::from_mode(0o755))?;
         for name in read_only {
             std::fs::set_permissions(repo.join(name), std::fs::Permissions::from_mode(0o755))?;
         }
         assert!(matches!(created, Err(WorktreeErr::CopyFailed { .. })));
-        assert!(!repo.with_file_name("repo.worktrees").join("bad").exists());
+        assert!(!repo.with_file_name("repo.worktrees").exists());
         assert_eq!(Worktree::list(Some(&repo))?.len(), 1);
         assert!(git(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/bad"]).is_err());
         Ok(remove_temp(&repo)?)
