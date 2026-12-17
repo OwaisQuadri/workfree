@@ -514,6 +514,7 @@ impl Worktree {
                 match component {
                     Component::CurDir => {}
                     Component::ParentDir if matches!(folder.components().next_back(), Some(Component::Normal(_))) => { folder.pop(); }
+                    Component::ParentDir if matches!(folder.components().next_back(), Some(Component::RootDir)) => {}
                     component => folder.push(component),
                 }
             }
@@ -2377,6 +2378,17 @@ mod tests {
         assert_eq!(git(&repo, &["show", "feat:new"])?, b"untracked");
         assert!(git(&repo, &["cat-file", "-e", "feat:build.log"]).is_err());
         Ok(remove_temp(&repo)?)
+    }
+
+    #[test]
+    fn worktree_dir_drops_parent_folders_past_the_root() -> TestResult {
+        let repo = temp_repo("worktree-dir-root")?;
+        let up = "../".repeat(repo.components().count() + 2);
+        git(&repo, &["config", "wf.worktreeDir", &format!("{up}wts")])?;
+        let folder = Worktree::new(repo.clone(), None, true, false).worktrees_folder();
+        remove_temp(&repo)?;
+        assert_eq!(folder, Some(PathBuf::from("/wts")));
+        Ok(())
     }
 
     fn feat_worktree(name: &str) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
