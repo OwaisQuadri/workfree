@@ -462,7 +462,7 @@ fn close_one(wt: &Worktree, wts: &[Worktree], repo: &Path, idle: u64, walk_start
             return Err(record.restore_or_keep(&entry, &moved, reason))
         }
     };
-    let closed = prepared.into_closed(moved_wt.storage_used().ok(), None);
+    let closed = prepared.into_closed(moved_wt.storage_used(&[]).ok(), None);
     let repo_state = state.repos.entry(repo.to_path_buf()).or_default();
     repo_state.pending.push(format!("auto-closed {} · idle {}", describe_close(&wt.name(), &closed), format_idle(idle)));
     repo_state.deleting.push(entry.clone());

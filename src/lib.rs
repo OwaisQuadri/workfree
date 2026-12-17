@@ -263,11 +263,11 @@ impl Worktree {
         Self { path, branch, is_main, is_locked }
     }
 
-    pub fn storage_used(&self) -> Result<WorktreeStorage, WorktreeErr> { 
+    pub fn storage_used(&self, nested: &[&Path]) -> Result<WorktreeStorage, WorktreeErr> {
         let mut wt_storage = WorktreeStorage::new(0, 0);
         let mut skip: HashSet<(u64, u64)> = HashSet::new();
 
-        fn walk_macos(dir: &Path, usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>, buf: &mut [u8]) -> Result<(), WorktreeErr> {
+        fn walk_macos(dir: &Path, nested: &[&Path], usage: &mut WorktreeStorage, skip: &mut HashSet<(u64, u64)>, buf: &mut [u8]) -> Result<(), WorktreeErr> {
 
 
             trait ReadableFromBuffer {
@@ -386,14 +386,14 @@ impl Worktree {
                     }
                 }
             }
-            for subdir in subdirs {
-                walk_macos(&subdir, usage, skip, buf)?;
+            for subdir in subdirs.iter().filter(|subdir| !nested.contains(&subdir.as_path())) {
+                walk_macos(subdir, nested, usage, skip, buf)?;
             }
             Ok(())
         }
 
         let mut buf = vec![0u8; 64 * 1024];
-        walk_macos(&self.path, &mut wt_storage, &mut skip, &mut buf)?;
+        walk_macos(&self.path, nested, &mut wt_storage, &mut skip, &mut buf)?;
         Ok(wt_storage)
     }
 
@@ -658,7 +658,7 @@ impl Worktree {
     }
 
     fn finish_close(&self, prepared: PreparedClose<'_>, offload_progress: Option<&mut dyn FnMut(&str)>) -> Result<Closed, WorktreeErr> {
-        let storage = self.storage_used().ok();
+        let storage = self.storage_used(&[]).ok();
         self.remove(prepared.main).map_err(|e| match &prepared.checkpoint {
             Some(sha) => WorktreeErr::RemoveAfterCheckpoint { sha: sha.clone(), source: Box::new(e) },
             None => e,
@@ -1795,11 +1795,11 @@ pub fn volume_uuid(path: &Path) -> Option<uuid_t> {
     ])
 }
 
-fn measure_for_cache(w: &Worktree, read_cached_at: Option<SystemTime>) -> (Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>) {
+fn measure_for_cache(w: &Worktree, nested: &[&Path], read_cached_at: Option<SystemTime>) -> (Result<WorktreeStorage, WorktreeErr>, Option<CacheUpdate>) {
     let event_id = unsafe {
         FSEventsGetCurrentEventId()
     };
-    let storage_result = w.storage_used();
+    let storage_result = w.storage_used(nested);
     let update = match (&storage_result, volume_uuid(&w.path)) {
         (Ok(storage), Some(uuid)) => Some(CacheUpdate {
             path: w.path.clone(),
@@ -1860,7 +1860,7 @@ pub fn measure_all(wts: &[Worktree], history_wait: Duration, progress: &(dyn Fn(
         progress(0, walk_count);
     }
     let walk = |w: &Worktree, read_cached_at: Option<SystemTime>| {
-        let (storage_result, update) = measure_for_cache(w, read_cached_at);
+        let (storage_result, update) = measure_for_cache(w, &w.nested(wts), read_cached_at);
         if let Ok(mut walked) = walked.lock() {
             *walked += 1;
             progress(*walked, walk_count);
@@ -1910,7 +1910,11 @@ pub fn refresh_cache(paths: &[PathBuf]) {
     let revalidated: Vec<(&PathBuf, (WorktreeStorageCacheEntry, FolderHistory))> = paths.iter().zip(revalidate_all(&cache, paths.iter(), Duration::MAX)).filter_map(|(p, checked)| Some((p, checked?))).collect();
     let updates: Vec<CacheUpdate> = map_with_walk_limit(&revalidated, |&(p, (cached, history))| match history {
         FolderHistory::Unchanged { .. } => Some(CacheUpdate { path: p.clone(), read_cached_at: Some(cached.cached_at), entry: Some(cached) }),
-        FolderHistory::Untrusted | FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => measure_for_cache(&Worktree::new(p.clone(), None, false, false), Some(cached.cached_at)).1,
+        FolderHistory::Untrusted | FolderHistory::Expired | FolderHistory::Changed | FolderHistory::Unfinished => {
+            let wts = Worktree::list(Some(p)).unwrap_or_default();
+            let w = Worktree::new(p.clone(), None, false, false);
+            measure_for_cache(&w, &w.nested(&wts), Some(cached.cached_at)).1
+        }
     }).into_iter().flatten().collect();
     if !updates.is_empty() {
         update_cache(|cache| updates.into_iter().for_each(|update| update.apply(cache)));
@@ -2372,7 +2376,7 @@ mod tests {
         for (path, is_forced) in [(checkpointed, false), (forced.path, true)] {
             let wts = Worktree::list(Some(&repo))?;
             let wt = wts.iter().find(|wt| wt.path == path).ok_or(WorktreeErr::InvalidPath)?;
-            let before = wt.storage_used()?;
+            let before = wt.storage_used(&[])?;
             let closed = wt.close(&wts, is_forced, None)?;
             assert!(!path.exists());
             assert_eq!(closed.storage.map(|storage| (storage.allocated, storage.private)), Some((before.allocated, before.private)));
@@ -2390,7 +2394,7 @@ mod tests {
         let mut clone = std::fs::OpenOptions::new().write(true).open(root.join("wt/clone"))?;
         clone.write_all(&[9u8; 64 << 10])?;
         clone.sync_all()?;
-        let storage = Worktree::new(root.join("wt"), None, false, false).storage_used()?;
+        let storage = Worktree::new(root.join("wt"), None, false, false).storage_used(&[])?;
         std::fs::remove_dir_all(&root)?;
         assert_eq!((storage.allocated, storage.private, storage.storage_saved()), (1 << 20, 64 << 10, (1 << 20) - (64 << 10)));
         Ok(())

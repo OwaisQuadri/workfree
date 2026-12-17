@@ -142,3 +142,16 @@ fn new_branch_removes_copy_of_untracked_nested_repository() -> TestResult {
     assert!(nested.join("file.txt").is_file());
     Ok(())
 }
+
+#[test]
+fn list_measures_main_checkout_without_worktrees_in_configured_dir() -> TestResult {
+    let s = Scratch::new("worktree-dir-size")?;
+    git(&s.repo, &["config", "wf.worktreeDir", ".claude/worktrees"])?;
+    s.wf_ok(&s.repo, &["new", "feat"])?;
+    std::fs::write(s.repo.join(".claude/worktrees/feat/big.bin"), vec![7u8; 4 << 20])?;
+    let listed = String::from_utf8(s.wf_ok(&s.root, &["list", "--path", &s.repo.to_string_lossy()])?.stdout)?;
+    let main_row: Vec<&str> = listed.lines().find(|line| line.starts_with('*')).ok_or("no main row")?.split_whitespace().collect();
+    assert_eq!(main_row.get(2), Some(&"~/repo"), "{listed}");
+    assert!(!matches!(main_row.get(4), Some(&("MB" | "GB"))), "{listed}");
+    Ok(())
+}
