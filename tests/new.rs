@@ -110,6 +110,7 @@ fn new_branch_starts_clean_without_source_changes_but_keeps_ignored_build_files(
     assert!(!wt.join("staged.txt").exists());
     assert_eq!(git(&s.repo, &["status", "--porcelain"])?, source_status);
     assert_eq!(std::fs::read_to_string(s.repo.join("tracked.txt"))?, "edited\n");
+    assert!(stderr.contains("removed copies of 3 uncommitted changes or untracked files ("), "{stderr}");
     for path in ["tracked.txt", "staged.txt", "untracked.txt"] {
         assert!(stderr.contains(&format!("wf:   {path}\n")), "{stderr}");
     }
@@ -125,10 +126,11 @@ fn new_branch_removes_copy_of_read_only_untracked_folder() -> TestResult {
     std::fs::write(pkg.join("f"), "cached\n")?;
     std::fs::set_permissions(pkg.join("f"), std::fs::Permissions::from_mode(0o444))?;
     std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o555))?;
-    s.wf_ok(&s.repo, &["new", "feat"])?;
+    let stderr = String::from_utf8(s.wf_ok(&s.repo, &["new", "feat"])?.stderr)?;
     let wt = s.root.join("repo.worktrees/feat");
     assert_eq!(git(&wt, &["status", "--porcelain"])?, "");
     assert!(!wt.join("gocache").exists());
+    assert!(stderr.contains("removed copies of 1 uncommitted change or untracked file ("), "{stderr}");
     assert!(pkg.join("f").is_file());
     assert_eq!(std::fs::metadata(&pkg)?.permissions().mode() & 0o777, 0o555);
     Ok(())

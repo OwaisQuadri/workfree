@@ -324,7 +324,7 @@ fn main() -> ExitCode {
                 Ok(Created { worktree: wt, is_cloned, discarded }) => {
                     auto_close::mark_active(&wt.path);
                     if !discarded.is_empty() {
-                        eprintln!("wf: the new branch starts clean; removed copies of {} uncommitted changes or untracked files (the source checkout keeps them; --keep-changes keeps the copies):", discarded.len());
+                        eprintln!("wf: the new branch starts clean; removed copies of {} uncommitted change{s} or untracked file{s} (the source checkout keeps them; --keep-changes keeps the copies):", discarded.len(), s = if discarded.len() == 1 { "" } else { "s" });
                         for path in discarded.iter().take(10) {
                             eprintln!("wf:   {path}");
                         }
