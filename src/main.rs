@@ -36,9 +36,8 @@ fn format_bytes(bytes: u64) -> String {
 fn format_path(path: &Path) -> String {
     if
         let Some(home_dir) = std::env::home_dir() &&
-        path.starts_with(&home_dir) 
+        let Ok(tilde_home_path) = path.strip_prefix(&home_dir)
     {
-        let tilde_home_path = path.trim_prefix(home_dir);
         let joined_path = Path::new("~/").join(tilde_home_path);
         format!("{}", joined_path.display())
     } else {
