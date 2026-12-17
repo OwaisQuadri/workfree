@@ -1,0 +1,71 @@
+use std::{path::{Path, PathBuf}, process::{Command, Output}};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    let out = Command::new("git").current_dir(dir).args(args).output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into())
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+struct Scratch {
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+impl Scratch {
+    fn new(name: &str) -> Result<Scratch, Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("wf-test-new-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("repo"))?;
+        let root = root.canonicalize()?;
+        let repo = root.join("repo");
+        git(&repo, &["init", "-q", "-b", "main"])?;
+        git(&repo, &["config", "user.name", "a"])?;
+        git(&repo, &["config", "user.email", "a@b"])?;
+        std::fs::write(repo.join("tracked.txt"), "one\n")?;
+        std::fs::write(repo.join(".gitignore"), "build/\n.claude/\n")?;
+        git(&repo, &["add", "-A"])?;
+        git(&repo, &["commit", "-q", "-m", "first"])?;
+        Ok(Scratch { root, repo })
+    }
+
+    fn wf(&self, dir: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(dir).env("HOME", &self.root).env("GIT_CONFIG_NOSYSTEM", "1").env("WF_NO_AUTO_CLOSE", "1").args(args).output()?)
+    }
+
+    fn wf_ok(&self, dir: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+        let out = self.wf(dir, args)?;
+        if !out.status.success() {
+            return Err(format!("wf {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into())
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod").args(["-R", "u+w"]).arg(&self.root).output();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn configured_worktree_dir_holds_new_worktree_that_list_open_and_close_find() -> TestResult {
+    let s = Scratch::new("worktree-dir")?;
+    git(&s.repo, &["config", "wf.worktreeDir", ".claude/worktrees"])?;
+    let wt = s.repo.join(".claude/worktrees/feat");
+    s.wf_ok(&s.repo, &["new", "feat"])?;
+    assert!(wt.join("tracked.txt").is_file());
+    assert!(!wt.join(".claude/worktrees/feat").exists());
+    assert!(!s.root.join("repo.worktrees").exists());
+    let listed = String::from_utf8(s.wf_ok(&s.repo, &["list"])?.stdout)?;
+    assert!(listed.contains("repo/.claude/worktrees/feat"), "{listed}");
+    let opened = String::from_utf8(s.wf_ok(&s.repo, &["open", "feat"])?.stdout)?;
+    assert_eq!(opened.trim_end(), wt.display().to_string());
+    s.wf_ok(&s.repo, &["close", "feat"])?;
+    assert!(!wt.exists());
+    Ok(())
+}

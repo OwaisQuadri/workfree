@@ -47,6 +47,12 @@ ON DISK counts blocks that a worktree shares with the main checkout once, on the
 - `wf close --offload` pushes the branch to its remote, then deletes the local branch.
 - `.wf-ignore` lists paths that `wf new` does not copy, in `.gitignore` format.
 
+`wf new` puts worktrees in `<repo>.worktrees/` next to the main checkout. To use another folder for one repository, set `wf.worktreeDir`. A relative path starts at the main checkout. If the folder is in the main checkout, add it to `.gitignore`.
+
+```zsh
+git config wf.worktreeDir .claude/worktrees
+```
+
 When you run a `wf` command, wf also closes worktrees in `<repo>.worktrees/` that nothing has changed for 3 days. It makes a checkpoint, the same as `wf close`. This check runs after the command. It checks the repository of the current folder and each repository where you ran `wf` before. It checks each repository at most once an hour and uses the limit of that repository. wf skips a worktree that a running process uses, such as a shell or dev server. That process has its current folder, a file open for writing, or an open folder in the worktree. It also skips a worktree with submodules; close that one with `wf close`. Your next `wf` command shows what closed:
 
 ```text

@@ -500,6 +500,11 @@ impl Worktree {
     }
 
     pub fn worktrees_folder(&self) -> Option<PathBuf> {
+        if let Ok(configured) = git(&self.path, &["config", "--type=path", "--get", "wf.worktreeDir"])
+            && !configured.trim_ascii_end().is_empty()
+        {
+            return Some(self.path.join(OsStr::from_bytes(configured.trim_ascii_end())))
+        }
         let repo = self.path.file_name()?.to_string_lossy();
         Some(self.path.parent()?.join(format!("{repo}.worktrees")))
     }
@@ -982,6 +987,7 @@ impl Worktree {
             .collect();
         let submodule_sources: Vec<PathBuf> = submodules.iter().map(|rel| self.path.join(rel)).collect();
         let mut nested = self.nested(wts);
+        nested.push(target);
         nested.extend(submodule_sources.iter().map(PathBuf::as_path));
         let mut is_cloned = true;
         replicate_dir(&self.path, target, &wf_ignore, &nested, true, &mut is_cloned)?;
@@ -1005,7 +1011,8 @@ impl Worktree {
 
     fn check_out_branch(&self, target: &Path, wts: &[Worktree]) -> Result<bool, WorktreeErr> {
         let wf_ignore = WfIgnore::load(&self.path)?;
-        let nested = self.nested(wts);
+        let mut nested = self.nested(wts);
+        nested.push(target);
         git(target, &["read-tree", "HEAD"])?;
         git(target, &["read-tree", "-m", "-u", "HEAD"])?;
         let target_index = git(target, &["ls-files", "-s", "-v", "-z"])?;
