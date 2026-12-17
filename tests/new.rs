@@ -123,3 +123,22 @@ fn keep_changes_keeps_source_changes_in_new_branch() -> TestResult {
     assert_eq!(git(&wt, &["status", "--porcelain"])?, source_status);
     Ok(())
 }
+
+#[test]
+fn new_branch_removes_copy_of_untracked_nested_repository() -> TestResult {
+    let s = Scratch::new("nested-repo")?;
+    let nested = s.repo.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    git(&nested, &["init", "-q"])?;
+    std::fs::write(nested.join("file.txt"), "nested\n")?;
+    let first = git(&s.repo, &["rev-parse", "HEAD"])?;
+    for (name, from) in [("feat", Vec::new()), ("from", vec!["--from", first.trim_end()])] {
+        let stderr = String::from_utf8(s.wf_ok(&s.repo, &[&["new", name][..], &from].concat())?.stderr)?;
+        let wt = s.root.join("repo.worktrees").join(name);
+        assert_eq!(git(&wt, &["status", "--porcelain"])?, "");
+        assert!(!wt.join("nested").exists());
+        assert!(stderr.contains("wf:   nested/\n"), "{stderr}");
+    }
+    assert!(nested.join("file.txt").is_file());
+    Ok(())
+}

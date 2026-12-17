@@ -1119,19 +1119,24 @@ impl Worktree {
     }
 }
 
-fn discard_changes(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
+fn changed_paths(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
     let status = git(checkout, &["status", "--porcelain", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=all"])?;
-    let changed: Vec<String> = status.split(|b| *b == 0)
+    Ok(status.split(|b| *b == 0)
         .filter_map(|entry| entry.get(3..))
         .filter(|path| !path.is_empty())
         .map(|path| String::from_utf8_lossy(path).into_owned())
-        .collect();
+        .collect())
+}
+
+fn discard_changes(checkout: &Path) -> Result<Vec<String>, WorktreeErr> {
+    let changed = changed_paths(checkout)?;
     if changed.is_empty() { return Ok(changed) }
     if git(checkout, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
         git(checkout, &["reset", "-q", "--hard", "HEAD"])?;
     }
-    git(checkout, &["clean", "-q", "-f", "-d"])?;
-    Ok(changed)
+    git(checkout, &["clean", "-q", "-ffd"])?;
+    let left = changed_paths(checkout)?;
+    Ok(changed.into_iter().filter(|path| !left.contains(path)).collect())
 }
 
 fn replicate_dir(src_dir: &Path, dst_dir: &Path, wf_ignore: &WfIgnore, nested: &[&Path], is_root: bool, is_cloned: &mut bool) -> Result<(), WorktreeErr> {
