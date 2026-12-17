@@ -331,9 +331,9 @@ test("a subagent call with worktree: true runs in a new wf checkout named after 
   expect(result).toBeUndefined();
   const [created] = f.wfCalls();
   expect(created.cwd).toBe("/repo/src");
-  expect(created.args.slice(0, 3)).toEqual(["new", "--open", "--"]);
-  expect(created.args[3]).toMatch(/^fix-login-bug-[0-9a-f]{6}$/);
-  expect(input).toEqual({ agent: "worker", task: "t", label: "Fix login bug!", cwd: `/w/r.worktrees/${created.args[3]}`, worktree: false });
+  expect(created.args.slice(0, 4)).toEqual(["new", "--open", "--keep-changes", "--"]);
+  expect(created.args[4]).toMatch(/^fix-login-bug-[0-9a-f]{6}$/);
+  expect(input).toEqual({ agent: "worker", task: "t", label: "Fix login bug!", cwd: `/w/r.worktrees/${created.args[4]}`, worktree: false });
 });
 
 test("a subagent call with worktree: true and a cwd makes the checkout from the repository of that cwd", async () => {
@@ -341,8 +341,8 @@ test("a subagent call with worktree: true and a cwd makes the checkout from the 
   const { input } = await call({ agent: "worker", task: "t", cwd: "../other", worktree: true });
   const [created] = f.wfCalls();
   expect(created.cwd).toBe("/repo/other");
-  expect(created.args[3]).toMatch(/^worker-[0-9a-f]{6}$/);
-  expect(input.cwd).toBe(`/w/r.worktrees/${created.args[3]}`);
+  expect(created.args[4]).toMatch(/^worker-[0-9a-f]{6}$/);
+  expect(input.cwd).toBe(`/w/r.worktrees/${created.args[4]}`);
 });
 
 test("a subagent call with worktree: true and a cwd in a subfolder of the repository runs in the same subfolder of the checkout", async () => {
@@ -351,13 +351,13 @@ test("a subagent call with worktree: true and a cwd in a subfolder of the reposi
   expect(f.calls.find((entry) => entry.command === "git")).toEqual({ command: "git", args: ["rev-parse", "--show-prefix"], cwd: "/repo/packages/foo" });
   const [created] = f.wfCalls();
   expect(created.cwd).toBe("/repo/packages/foo");
-  expect(input.cwd).toBe(`/w/r.worktrees/${created.args[3]}/packages/foo`);
+  expect(input.cwd).toBe(`/w/r.worktrees/${created.args[4]}/packages/foo`);
 });
 
 test("subagent tasks with worktree: true from a subfolder of the repository each run in that subfolder of their checkout", async () => {
   const { f, call } = subagentHook(fixture({ respond: checkoutResponse("packages/foo/") }));
   const { input } = await call({ tasks: [{ agent: "worker", task: "a" }, { agent: "worker", task: "b" }], worktree: true }, "/repo/packages/foo");
-  const names = f.wfCalls().map((created) => created.args[3]);
+  const names = f.wfCalls().map((created) => created.args[4]);
   expect(input.tasks).toEqual([
     { agent: "worker", task: "a", cwd: `/w/r.worktrees/${names[0]}/packages/foo` },
     { agent: "worker", task: "b", cwd: `/w/r.worktrees/${names[1]}/packages/foo` },
@@ -369,7 +369,7 @@ test("subagent tasks with worktree: true each get their own checkout, and a task
   const tasks = [{ agent: "worker", task: "a" }, { agent: "worker", task: "b" }, { agent: "worker", task: "c", cwd: "/mine" }];
   const { result, input } = await call({ tasks, worktree: true });
   expect(result).toBeUndefined();
-  const names = f.wfCalls().map((created) => created.args[3]);
+  const names = f.wfCalls().map((created) => created.args[4]);
   expect(names).toHaveLength(2);
   expect(new Set(names).size).toBe(2);
   expect(input).toEqual({

@@ -13,7 +13,7 @@ description: Use when a task needs a separate git checkout, such as parallel wor
 Otherwise, work in the current checkout.
 
 ## Use
-- Create: wf tool, action `new`, `name` = branch name. Omit `name` to get a generated `wf/<id>` branch. The name of an existing branch checks out that branch.
+- Create: wf tool, action `new`, `name` = branch name. Omit `name` to get a generated `wf/<id>` branch. The name of an existing branch checks out that branch. A new branch starts clean, without the uncommitted work of the current checkout.
 - Open an existing worktree again: action `open`, `name` = branch or folder name.
 - To see all worktrees and their sizes, run `wf list` in bash. To see the space saved, run `wf status` in bash.
 

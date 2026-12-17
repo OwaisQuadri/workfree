@@ -2,7 +2,7 @@
 
 `wf` keeps git worktrees from filling your disk, for you and for your agents.
 
-A new worktree is a copy-on-write clone of your checkout, so it uses almost no disk until files change. In a test repository, `wf new` copied a 464 MB `target/` in 0.4 seconds, and the copy used 4 kB of new disk. The clone also has your uncommitted changes and your built `target/` or `node_modules/`, so builds start warm.
+A new worktree is a copy-on-write clone of your checkout, so it uses almost no disk until files change. In a test repository, `wf new` copied a 464 MB `target/` in 0.4 seconds, and the copy used 4 kB of new disk. The clone also has your built `target/` or `node_modules/`, so builds start warm. A new branch starts clean: `wf new` removes the copies of your uncommitted changes and untracked files from the new worktree and lists them. Your checkout keeps them. To keep the copies, use `wf new <branch> --keep-changes`.
 
 Worktrees that nobody uses get closed. When you run `wf` and a worktree has had no change for 3 days, `wf` saves the uncommitted work as a checkpoint commit and deletes the worktree. `wf close` does the same at once, and `wf status` shows the disk that the clones save and the disk that closes gave back. Agents use the same commands: the [Pi package](#pi-package) gives them a `wf` tool to make, open and close worktrees.
 
@@ -74,7 +74,7 @@ For all options, run `wf --help` or `wf <command> --help`.
 
 ## Pi package
 
-This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf` tool and a skill for work in worktrees. A single `subagent` run or a `tasks` call with `worktree: true` runs in a new wf checkout instead of a plain git worktree. The wf checkout copies your uncommitted work; the git worktree of pi-subagents starts from a clean checkout. `options.chain` launches, the `subagent_workflow` tool and calls with `options.baseRef` or `options.machine` keep the behavior of pi-subagents. So does a `tasks` call where every item sets its own `cwd`: pi-subagents may refuse it or make its own git worktrees.
+This repository is also a [Pi](https://pi.dev) package. It gives the agent a `wf` tool and a skill for work in worktrees. A single `subagent` run or a `tasks` call with `worktree: true` runs in a new wf checkout instead of a plain git worktree. The wf checkout copies your uncommitted work (it runs `wf new --keep-changes`); the git worktree of pi-subagents starts from a clean checkout. `options.chain` launches, the `subagent_workflow` tool and calls with `options.baseRef` or `options.machine` keep the behavior of pi-subagents. So does a `tasks` call where every item sets its own `cwd`: pi-subagents may refuse it or make its own git worktrees.
 
 ```zsh
 pi install git:github.com/OwaisQuadri/workfree

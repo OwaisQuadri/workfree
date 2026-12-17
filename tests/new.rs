@@ -83,3 +83,43 @@ fn from_starts_new_branch_at_given_commit_instead_of_current_checkout() -> TestR
     assert_eq!(git(&wt, &["status", "--porcelain"])?, "");
     Ok(())
 }
+
+fn dirty(s: &Scratch) -> Result<String, Box<dyn std::error::Error>> {
+    std::fs::write(s.repo.join("tracked.txt"), "edited\n")?;
+    std::fs::write(s.repo.join("staged.txt"), "staged\n")?;
+    git(&s.repo, &["add", "staged.txt"])?;
+    std::fs::write(s.repo.join("untracked.txt"), "untracked\n")?;
+    std::fs::create_dir_all(s.repo.join("build"))?;
+    std::fs::write(s.repo.join("build/out.o"), "built\n")?;
+    git(&s.repo, &["status", "--porcelain"])
+}
+
+#[test]
+fn new_branch_starts_clean_without_source_changes_but_keeps_ignored_build_files() -> TestResult {
+    let s = Scratch::new("clean-start")?;
+    let source_status = dirty(&s)?;
+    let out = s.wf_ok(&s.repo, &["new", "feat"])?;
+    let wt = s.root.join("repo.worktrees/feat");
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(git(&wt, &["status", "--porcelain"])?, "");
+    assert_eq!(std::fs::read_to_string(wt.join("build/out.o"))?, "built\n");
+    assert_eq!(std::fs::read_to_string(wt.join("tracked.txt"))?, "one\n");
+    assert!(!wt.join("untracked.txt").exists());
+    assert!(!wt.join("staged.txt").exists());
+    assert_eq!(git(&s.repo, &["status", "--porcelain"])?, source_status);
+    assert_eq!(std::fs::read_to_string(s.repo.join("tracked.txt"))?, "edited\n");
+    for path in ["tracked.txt", "staged.txt", "untracked.txt"] {
+        assert!(stderr.contains(&format!("wf:   {path}\n")), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn keep_changes_keeps_source_changes_in_new_branch() -> TestResult {
+    let s = Scratch::new("keep-changes")?;
+    let source_status = dirty(&s)?;
+    s.wf_ok(&s.repo, &["new", "feat", "--keep-changes"])?;
+    let wt = s.root.join("repo.worktrees/feat");
+    assert_eq!(git(&wt, &["status", "--porcelain"])?, source_status);
+    Ok(())
+}

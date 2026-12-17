@@ -7,7 +7,7 @@ use shell_hook::{Shell, ShellHookErr};
 use std::process::ExitCode;
 use std::{collections::HashSet, error::Error, io::IsTerminal, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime}};
 use clap::Parser;
-use workfree_rust::{ Closed, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, WorktreeStorage, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
+use workfree_rust::{ Closed, Created, LedgerErr, Offload, ReclaimRecord, Reclaimed, Worktree, WorktreeErr, WorktreeStorage, is_force_warning_on, known_repositories, load_cache, measure_all, refresh_cache, remember_repository, update_cache };
 
 fn peak_rss_kb() -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -301,7 +301,7 @@ fn main() -> ExitCode {
             }
         }
 
-        Command::New { name, is_opening, from } => {
+        Command::New { name, is_opening, from, is_keeping_changes } => {
             let created = std::env::current_dir()
                 .map_err(|_| WorktreeErr::InvalidPath)
                 .and_then(|cwd| {
@@ -312,11 +312,20 @@ fn main() -> ExitCode {
                             Err(e) => eprintln!("wf: could not write .wf-ignore: {e}"),
                         }
                     }
-                    Worktree::create(&cwd, name.as_deref(), from.as_deref())
+                    Worktree::create(&cwd, name.as_deref(), from.as_deref(), *is_keeping_changes)
                 });
             match created {
-                Ok((wt, is_cloned)) => {
+                Ok(Created { worktree: wt, is_cloned, discarded }) => {
                     auto_close::mark_active(&wt.path);
+                    if !discarded.is_empty() {
+                        eprintln!("wf: the new branch starts clean; removed copies of {} uncommitted changes or untracked files (the source checkout keeps them; --keep-changes keeps the copies):", discarded.len());
+                        for path in discarded.iter().take(10) {
+                            eprintln!("wf:   {path}");
+                        }
+                        if discarded.len() > 10 {
+                            eprintln!("wf:   and {} more", discarded.len() - 10);
+                        }
+                    }
                     if let Ok(wts) = Worktree::list(Some(&wt.path)) {
                         remember(&wts);
                     }

@@ -273,8 +273,8 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     if (result.code !== 0) throw new Error(result.stderr.trim() || `wf exited with code ${result.code}`);
     return result;
   };
-  const createWorktree = async ({ name, cwd, signal }: { name?: string; cwd: string; signal?: AbortSignal }) => {
-    const checkout = checkoutOf(await runWf({ args: ["new", "--open", ...(name ? ["--", name] : [])], cwd, signal }));
+  const createWorktree = async ({ name, cwd, signal, isKeepingChanges }: { name?: string; cwd: string; signal?: AbortSignal; isKeepingChanges?: boolean }) => {
+    const checkout = checkoutOf(await runWf({ args: ["new", "--open", ...(isKeepingChanges ? ["--keep-changes"] : []), ...(name ? ["--", name] : [])], cwd, signal }));
     const key = canonical(checkout.path);
     const id = identity(key);
     if (id !== undefined) createdPaths.set(key, id);
@@ -295,7 +295,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
         const subfolder = prefix.code === 0 ? prefix.stdout.trim().replace(/\/+$/, "") : "";
         const paths: string[] = [];
         try {
-          for (const target of targets) paths.push((await createWorktree({ name: subagentBranchName(target), cwd: repo, signal: ctx.signal })).path);
+          for (const target of targets) paths.push((await createWorktree({ name: subagentBranchName(target), cwd: repo, signal: ctx.signal, isKeepingChanges: true })).path);
         } catch (error) {
           const created = paths.length > 0 ? ` Already created: ${paths.join(", ")}.` : "";
           return {

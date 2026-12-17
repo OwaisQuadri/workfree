@@ -34,7 +34,7 @@ fn write(dir: &Path, path: &str, content: &str) -> std::io::Result<()> {
 }
 
 fn wf_new(root: &Path, repo: &Path, name: &str) -> Result<(Output, PathBuf), Box<dyn std::error::Error>> {
-    let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(repo).env("HOME", root).env("WF_NO_AUTO_CLOSE", "1").args(["new", name]).output()?;
+    let out = Command::new(env!("CARGO_BIN_EXE_wf")).current_dir(repo).env("HOME", root).env("WF_NO_AUTO_CLOSE", "1").args(["new", name, "--keep-changes"]).output()?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).into_owned().into())
     }
