@@ -101,7 +101,8 @@ then add the "Rules for agents" from its README to your user-level instructions 
 - To get the path of an existing worktree, run `command wf open <name>`.
 - Run `wf list` to see the worktrees and `wf status` to see the disk they save.
 - When the task is done, run `wf close <name>` from the main checkout. It commits uncommitted work as a checkpoint commit, then deletes the folder.
-- Use `--offload` (pushes the branch, then deletes it locally) or `--force` (deletes uncommitted work) only when the user asks.
+- Use `--offload` (pushes the branch, then deletes it locally) only when the user asks.
+- You can use `--force` (deletes uncommitted work) on any worktree without a question, when you can give a reason. In your report, give each worktree that you closed and the reason.
 - Never delete a worktree folder by hand.
 
 ## Contributing

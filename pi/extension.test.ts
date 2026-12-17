@@ -138,48 +138,13 @@ test("close of the worktree that holds the session directory is refused", async 
   expect(f.wfCalls().map((call) => call.args[0])).toEqual(["open"]);
 });
 
-test("close with force needs the user to approve", async () => {
-  const approved = fixture({ isApproved: true });
-  approved.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
-  await approved.run({ action: "close", name: "x", force: true });
-  expect(approved.wfCalls().at(-1)?.args).toEqual(["close", "--force", "--", "x"]);
-
-  const declined = fixture({ isApproved: false });
-  declined.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
-  await expect(declined.run({ action: "close", name: "x", force: true })).rejects.toThrow("force needs the user to approve");
-  expect(declined.wfCalls().map((call) => call.args[0])).toEqual(["open"]);
-
-  const headless = fixture({ hasUI: false });
-  headless.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
-  await expect(headless.run({ action: "close", name: "x", force: true })).rejects.toThrow("force needs the user to approve");
-  expect(headless.confirmations).toEqual([]);
-  expect(headless.wfCalls().map((call) => call.args[0])).toEqual(["open"]);
-});
-
-test("close with force of a worktree that this session created needs no approval", async () => {
-  const path = join(scratch, "own tree");
-  mkdirSync(path, { recursive: true });
-  const f = fixture({ isApproved: false });
-  f.responses.set("new", ok(`${path}\n`));
-  f.responses.set(`${bin} open -- x`, ok(`${path}\n`));
-  await f.run({ action: "new", name: "x" });
-  await f.run({ action: "close", name: "x", force: true });
-  expect(f.confirmations).toEqual([]);
-  expect(f.wfCalls().at(-1)?.args).toEqual(["close", "--force", "--", "x"]);
-});
-
-test("close with force of a worktree that was closed outside the tool and created again needs approval", async () => {
-  const path = join(scratch, "recreated tree");
-  mkdirSync(path, { recursive: true });
-  const f = fixture({ isApproved: false });
-  f.responses.set("new", ok(`${path}\n`));
-  f.responses.set(`${bin} open -- x`, ok(`${path}\n`));
-  await f.run({ action: "new", name: "x" });
-  rmSync(path, { recursive: true });
-  mkdirSync(path);
-  await expect(f.run({ action: "close", name: "x", force: true })).rejects.toThrow("force needs the user to approve");
-  expect(f.confirmations).toEqual(["Discard uncommitted work?"]);
-  expect(f.wfCalls().at(-1)?.args).toEqual(["open", "--", "x"]);
+test("close with force of a worktree that another session created runs without a question", async () => {
+  for (const f of [fixture({ isApproved: false }), fixture({ hasUI: false })]) {
+    f.responses.set(`${bin} open -- x`, ok("/w/r.worktrees/x\n"));
+    await f.run({ action: "close", name: "x", force: true });
+    expect(f.confirmations).toEqual([]);
+    expect(f.wfCalls().at(-1)?.args).toEqual(["close", "--force", "--", "x"]);
+  }
 });
 
 test("a failing wf throws its stderr, and warnings on success reach the result", async () => {

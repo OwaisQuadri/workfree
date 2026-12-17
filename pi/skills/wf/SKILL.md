@@ -36,6 +36,6 @@ A single `subagent` run or a `tasks` call with `worktree: true` runs in a wf che
 - Action `close`, with `name`. wf commits uncommitted work as a checkpoint commit, then removes the checkout.
 - `offload: true` also pushes the branch to its remote, so the work becomes visible there. Then it deletes the local branch.
 - Set `offload` when you finished the work or pushed it for review, and you do not need the local copy. A close without `offload` keeps the branch locally.
-- `force` deletes uncommitted work. A worktree that this session created closes without a question. Any other worktree needs the user's approval. Use `force` only when nobody needs the uncommitted work.
-- Close only the worktrees that you created in this task, or that the user names.
+- `force` deletes uncommitted work. You can close any worktree with `force` without a question. Use `force` only when you can give a reason, for example: the work is in a commit, or the work is not necessary.
+- In your report, give each worktree that you closed and the reason.
 - The tool refuses to close the worktree that this session runs in.
