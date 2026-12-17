@@ -2,7 +2,7 @@
 
 ## Build
 
-You need macOS, git 2.44 or newer, a Rust toolchain and, for the Pi package, Bun.
+You need macOS, git 2.44 or newer, Rust 1.91 or newer and, for the Pi package, Bun.
 
 ```zsh
 cargo build

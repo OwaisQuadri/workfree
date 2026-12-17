@@ -6,7 +6,7 @@ A new worktree is a copy-on-write clone of your checkout, so it uses almost no d
 
 `wf close` saves the uncommitted work as a checkpoint commit and deletes the worktree. If you turn on auto-close, `wf` also deletes worktrees that have had no change for 3 days and have no uncommitted work. `wf close` shows what it removed, and `wf status` shows the disk that the clones save and the disk that closes gave back. Agents use the same commands: the [Pi package](#pi-package) gives them a `wf` tool to make, open and close worktrees.
 
-Requires macOS with APFS, git 2.44 or newer, and Rust to build (the install script gets Rust if it is missing).
+Requires macOS with APFS, git 2.44 or newer, and Rust 1.91 or newer to build (the install script gets Rust if it is missing).
 
 ## Install
 
