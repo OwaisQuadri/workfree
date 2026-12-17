@@ -523,11 +523,15 @@ impl Worktree {
             .status()
             .map_err(|_| WorktreeErr::GitError)?
             .success();
+        if is_existing_branch && from.is_some() { return Err(WorktreeErr::FromExistingBranch(branch.to_owned())) }
+        let from_commit = from.map(|from| {
+            let commit = git(&self.path, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{from}^{{commit}}")]).map_err(|_| WorktreeErr::FromNotCommit(from.to_owned()))?;
+            String::from_utf8(commit).map(|commit| commit.trim_end().to_owned()).map_err(|_| WorktreeErr::DecodeError)
+        }).transpose()?;
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.path).args(["worktree", "add", "--no-checkout"]);
-        match (is_existing_branch, from) {
-            (true, Some(_)) => return Err(WorktreeErr::FromExistingBranch(branch.to_owned())),
-            (true, None) => { cmd.arg(target).arg(branch); }
+        match (is_existing_branch, from_commit) {
+            (true, _) => { cmd.arg(target).arg(branch); }
             (false, Some(from)) => { cmd.args(["--no-track", "-b", branch]).arg(target).arg(from); }
             (false, None) => { cmd.arg("-b").arg(branch).arg(target); }
         }
@@ -1495,6 +1499,9 @@ pub enum WorktreeErr {
 
     #[error("branch {0} already exists; --from works only for a new branch")]
     FromExistingBranch(String),
+
+    #[error("--from {0} is not a commit, branch or tag")]
+    FromNotCommit(String),
 
     #[error("git: {0}")]
     GitFailed(String),

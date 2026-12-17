@@ -155,3 +155,30 @@ fn list_measures_main_checkout_without_worktrees_in_configured_dir() -> TestResu
     assert!(!matches!(main_row.get(4), Some(&("MB" | "GB"))), "{listed}");
     Ok(())
 }
+
+#[test]
+fn from_new_branch_does_not_track_the_start_ref() -> TestResult {
+    let s = Scratch::new("from-no-track")?;
+    git(&s.repo, &["config", "branch.autoSetupMerge", "always"])?;
+    s.wf_ok(&s.repo, &["new", "feat", "--from", "main"])?;
+    assert!(git(&s.repo, &["config", "--get", "branch.feat.merge"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn from_is_refused_for_existing_branch_and_for_a_value_that_is_not_a_commit() -> TestResult {
+    let s = Scratch::new("from-refused")?;
+    git(&s.repo, &["branch", "feat"])?;
+    for (args, message) in [
+        (["new", "feat", "--from=main"], "branch feat already exists; --from works only for a new branch"),
+        (["new", "fix", "--from=--detach"], "--from --detach is not a commit, branch or tag"),
+        (["new", "fix", "--from=missing"], "--from missing is not a commit, branch or tag"),
+    ] {
+        let out = s.wf(&s.repo, &args)?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr)?.contains(message), "{args:?}");
+    }
+    assert!(!s.root.join("repo.worktrees").exists());
+    assert!(git(&s.repo, &["rev-parse", "--verify", "-q", "refs/heads/fix"]).is_err());
+    Ok(())
+}
