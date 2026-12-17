@@ -537,6 +537,7 @@ impl Worktree {
             let commit = git(&self.path, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{from}^{{commit}}")]).map_err(|_| WorktreeErr::FromNotCommit(from.to_owned()))?;
             String::from_utf8(commit).map(|commit| commit.trim_end().to_owned()).map_err(|_| WorktreeErr::DecodeError)
         }).transpose()?;
+        let is_parent_new = target.parent().is_some_and(|parent| std::fs::symlink_metadata(parent).is_err());
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.path).args(["worktree", "add", "--no-checkout"]);
         match (is_existing_branch, from_commit) {
@@ -561,6 +562,9 @@ impl Worktree {
                 let _ = Command::new("git").current_dir(&self.path).args(["worktree", "remove", "--force"]).arg(target).output();
                 if std::fs::symlink_metadata(target).is_ok() {
                     let _ = std::fs::remove_dir_all(target);
+                }
+                if is_parent_new && let Some(parent) = target.parent() {
+                    let _ = std::fs::remove_dir(parent);
                 }
                 if !is_existing_branch {
                     let _ = Command::new("git").current_dir(&self.path).args(["branch", "-D", branch]).output();
@@ -3464,7 +3468,7 @@ mod tests {
             std::fs::set_permissions(repo.join(name), std::fs::Permissions::from_mode(0o755))?;
         }
         assert!(matches!(created, Err(WorktreeErr::CopyFailed { .. })));
-        assert!(!repo.with_file_name("repo.worktrees").join("bad").exists());
+        assert!(!repo.with_file_name("repo.worktrees").exists());
         assert_eq!(Worktree::list(Some(&repo))?.len(), 1);
         assert!(git(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/bad"]).is_err());
         Ok(remove_temp(&repo)?)
