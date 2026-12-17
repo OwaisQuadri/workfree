@@ -48,7 +48,7 @@ enum AutoCloseErr {
     #[error("it has submodules; close it with wf close")]
     HasSubmodules,
 
-    #[error("{} has uncommitted changes; auto-close never commits them. Commit them, or close it with wf close", .0.display())]
+    #[error("{} has uncommitted changes; auto-close never commits them. Commit them, or close it with wf close", crate::format_path(.0))]
     UncommittedWork(PathBuf),
 
     #[error("could not lock it: {0}")]

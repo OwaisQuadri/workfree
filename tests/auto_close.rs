@@ -278,7 +278,7 @@ fn idle_worktree_with_uncommitted_work_is_skipped_and_reported_without_a_commit(
     assert_eq!(s.git(&s.repo, &["rev-parse", "feat"])?, tip);
     assert_eq!(s.git(&wt, &["status", "--porcelain"])?, "?? notes.txt");
     let lines = String::from_utf8(s.wf(&["list"], true)?.stderr)?;
-    assert!(lines.starts_with(&format!("wf: auto-close skipped feat: {} has uncommitted changes", wt.display())), "{lines}");
+    assert!(lines.starts_with(&format!("wf: auto-close skipped feat: ~/{} has uncommitted changes", wt.strip_prefix(&s.root)?.display())), "{lines}");
     Ok(())
 }
 
