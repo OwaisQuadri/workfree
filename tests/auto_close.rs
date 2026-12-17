@@ -253,7 +253,7 @@ fn idle_worktree_auto_closes_with_checkpoint_and_next_command_prints_it() -> Tes
     let next = s.wf(&["status"], true)?;
     let stderr = String::from_utf8(next.stderr)?;
     let line = stderr.lines().next().ok_or("no line")?;
-    assert!(line.starts_with(&format!("wf: auto-closed feat (checkpoint {sha}) · ")) && line.contains(" reclaimed · idle ") && line.ends_with(" seconds"), "{stderr}");
+    assert!(line.starts_with(&format!("wf: auto-closed feat (checkpoint {sha}) · ")) && line.contains(" of disk freed") && line.contains(" · idle ") && line.ends_with(" seconds"), "{stderr}");
     assert!(String::from_utf8(next.stdout)?.contains("1 worktree closed"));
     let after = s.wf(&["status"], true)?;
     assert!(!String::from_utf8(after.stderr)?.contains("auto-closed"));

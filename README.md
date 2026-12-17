@@ -39,7 +39,7 @@ wf close
 
 ON DISK counts blocks that a worktree shares with the main checkout once, on the main checkout, so the ON DISK of a worktree is what deleting it frees. Blocks that worktrees share only with each other count in no ON DISK, so the total is a lower bound; closing one of them moves those blocks into the other's ON DISK.
 
-`wf close` commits your changes as `wf: checkpoint` on the branch, removes the worktree and takes you back to the main checkout.
+`wf close` commits your changes as `wf: checkpoint` on the branch, removes the worktree and takes you back to the main checkout. It shows the size that it removed and the disk that it freed. For a clone, the freed disk is small, because most blocks are copy-on-write shares with other checkouts.
 
 - `wf open feat` goes to an existing worktree.
 - `wf new feat --from origin/main` starts the new branch at `origin/main` instead of the current checkout.
@@ -57,7 +57,7 @@ git config wf.worktreeDir .claude/worktrees
 When you run a `wf` command, wf also closes worktrees in `<repo>.worktrees/` that nothing has changed for 3 days. It makes a checkpoint, the same as `wf close`. This check runs after the command. It checks the repository of the current folder and each repository where you ran `wf` before. It checks each repository at most once an hour and uses the limit of that repository. wf skips a worktree that a running process uses, such as a shell or dev server. That process has its current folder, a file open for writing, or an open folder in the worktree. It also skips a worktree with submodules; close that one with `wf close`. Your next `wf` command shows what closed:
 
 ```text
-wf: auto-closed feat (checkpoint 9b52eec) · 1.20 GB reclaimed · idle 4 days
+wf: auto-closed feat (checkpoint 9b52eec) · 1.21 GB removed, 12.3 MB of disk freed (1.20 GB was shared with other checkouts by copy-on-write) · idle 4 days
 ```
 
 Change the limit, or turn it off, for one repository:

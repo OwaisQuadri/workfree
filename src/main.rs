@@ -76,7 +76,10 @@ fn describe_close(name: &str, closed: &Closed) -> String {
         Some(Offload::Deleted { remote, is_pushed: false }) => format!(" · already on {}", remote.display()),
         _ => String::new(),
     };
-    let reclaimed = closed.storage.map(|storage| format!(" · {} reclaimed", format_bytes(storage.private.saturating_add_signed(closed.objects_freed)))).unwrap_or_default();
+    let reclaimed = closed.storage.map(|storage| {
+        let freed = format!(" · {} removed, {} of disk freed", format_bytes(storage.allocated), format_bytes(storage.private.saturating_add_signed(closed.objects_freed)));
+        if storage.storage_saved() == 0 { freed } else { format!("{freed} ({} was shared with other checkouts by copy-on-write)", format_bytes(storage.storage_saved())) }
+    }).unwrap_or_default();
     format!("{name}{saved}{offloaded}{reclaimed}")
 }
 
