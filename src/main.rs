@@ -77,7 +77,10 @@ fn describe_close(name: &str, closed: &Closed) -> String {
         _ => String::new(),
     };
     let reclaimed = closed.storage.map(|storage| {
-        let freed = format!(" · {} removed, {} of disk freed", format_bytes(storage.allocated), format_bytes(storage.private.saturating_add_signed(closed.objects_freed)));
+        let mut freed = format!(" · {} removed, {} of disk freed", format_bytes(storage.allocated), format_bytes(storage.private.saturating_add_signed(closed.objects_freed)));
+        if closed.objects_freed < 0 && (closed.checkpoint.is_some() || !closed.nested_checkpoints.is_empty()) {
+            freed.push_str(&format!(", {} kept in the repository by the checkpoint", format_bytes(closed.objects_freed.unsigned_abs())));
+        }
         if storage.storage_saved() == 0 { freed } else { format!("{freed} ({} was shared with other checkouts by copy-on-write)", format_bytes(storage.storage_saved())) }
     }).unwrap_or_default();
     format!("{name}{saved}{offloaded}{reclaimed}")

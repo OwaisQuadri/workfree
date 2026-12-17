@@ -73,3 +73,14 @@ fn close_of_clone_reports_size_removed_and_copy_on_write_share_not_only_zero_fre
     assert!(line.ends_with(" was shared with other checkouts by copy-on-write)"), "{line}");
     Ok(())
 }
+
+#[test]
+fn close_with_checkpoint_reports_data_that_the_checkpoint_keeps() -> TestResult {
+    let s = Scratch::new("close-checkpoint")?;
+    s.wf(&s.repo, &["new", "feat"])?;
+    std::fs::write(s.root.join("repo.worktrees/feat/notes.txt"), vec![7u8; 1 << 20])?;
+    let (_, stderr) = s.wf(&s.repo, &["close", "feat"])?;
+    let line = stderr.lines().find(|line| line.starts_with("wf: closed feat (checkpoint ")).ok_or(stderr.clone())?;
+    assert!(line.contains(" of disk freed, ") && line.contains(" kept in the repository by the checkpoint ("), "{line}");
+    Ok(())
+}
