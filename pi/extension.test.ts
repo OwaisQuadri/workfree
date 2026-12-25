@@ -425,7 +425,7 @@ test("the tool runs the package's target/release/wf, puts its folder first on PA
   const built = fixture();
   expect(process.env.PATH?.split(":")[0]).toBe(releaseDirectory);
   await built.run({ action: "new" });
-  expect(built.calls.map((call) => call.command)).toEqual([bin]);
+  expect(built.calls.map((call) => call.command)).toEqual([bin, "git"]);
 });
 
 test("the build command enters the package root in zsh and runs the manifest's pi.compile", () => {
@@ -491,4 +491,47 @@ test("new with from starts the branch at that ref, and refuses an existing branc
     await expect(run({ action: "new", name: "refused", from })).rejects.toThrow(`--from ${from} is not a commit, branch or tag`);
   }
   expect(existsSync(join(`${repo}.worktrees`, "refused"))).toBe(false);
+}, 600_000);
+
+test("new tells how to update the checkout that it copied when that checkout is behind its upstream, also with from, and the update keeps uncommitted work", async () => {
+  const { repo, git, run } = await realFixture();
+  const other = join(dirname(repo), "other");
+  const update = `git -C '${repo}' pull --no-rebase --ff-only`;
+  const notice = (count: string) => [
+    `Notice: wf copied files from the checkout ${repo}, which is ${count} behind origin/main as of the last fetch. The new worktree is usable. Before you make the next worktree, update that checkout. This command keeps uncommitted work:`,
+    update,
+    "If the command fails, leave that checkout as it is and tell the user.",
+  ].join("\n");
+  const upstreamCommit = () => {
+    git("-C", other, "commit", "-q", "--allow-empty", "-m", "upstream");
+    git("-C", other, "push", "-q", "origin", "main");
+    git("fetch", "-q");
+  };
+  expect(text(await run({ action: "new", name: "without-upstream" }))).not.toContain("Notice:");
+  git("clone", "-q", "--bare", repo, join(dirname(repo), "origin.git"));
+  git("remote", "add", "origin", join(dirname(repo), "origin.git"));
+  git("fetch", "-q");
+  git("branch", "-q", "--set-upstream-to", "origin/main");
+  git("clone", "-q", join(dirname(repo), "origin.git"), other);
+
+  upstreamCommit();
+  const old = await run({ action: "new", name: "old" });
+  expect(text(old)).toContain(notice("1 commit"));
+  expect(text(old).split("\n").at(-1)).toBe(`cd '${repo}.worktrees/old' &&`);
+  upstreamCommit();
+  expect(text(await run({ action: "new", name: "current", from: "origin/main" }))).toContain(notice("2 commits"));
+  expect(git("rev-parse", "current")).toBe(git("rev-parse", "origin/main"));
+  expect(text(await run({ action: "open", name: "old" }))).not.toContain("Notice:");
+  expect(text(await run({ action: "new", name: "from-worktree", repo: `${repo}.worktrees/old` }))).not.toContain("Notice:");
+
+  git("checkout", "-q", "--detach");
+  expect(text(await run({ action: "new", name: "detached" }))).not.toContain("Notice:");
+  git("checkout", "-q", "main");
+  git("config", "pull.rebase", "true");
+
+  writeFileSync(join(repo, "a.txt"), "edited\n");
+  execFileSync("/bin/zsh", ["-c", update], { stdio: "ignore" });
+  expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("edited\n");
+  expect(git("rev-parse", "main")).toBe(git("rev-parse", "origin/main"));
+  expect(text(await run({ action: "new", name: "after-update" }))).not.toContain("Notice:");
 }, 600_000);

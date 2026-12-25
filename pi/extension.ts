@@ -272,6 +272,15 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
   const createWorktree = async ({ name, from, cwd, signal, isKeepingChanges }: { name?: string; from?: string; cwd: string; signal?: AbortSignal; isKeepingChanges?: boolean }) => {
     return checkoutOf(await runWf({ args: ["new", "--open", ...(isKeepingChanges ? ["--keep-changes"] : []), ...(from ? [`--from=${from}`] : []), ...(name ? ["--", name] : [])], cwd, signal }));
   };
+  const oldCheckoutNotice = async ({ cwd, signal }: { cwd: string; signal?: AbortSignal }) => {
+    const behind = await pi.exec("git", ["rev-list", "--count", "HEAD..@{upstream}"], { cwd, signal });
+    const count = Number(behind.stdout);
+    if (behind.code !== 0 || count === 0) return "";
+    const names = await pi.exec("git", ["rev-parse", "--show-toplevel", "--abbrev-ref", "@{upstream}"], { cwd, signal });
+    if (names.code !== 0) return "";
+    const [checkout, upstream] = names.stdout.split("\n");
+    return `Notice: wf copied files from the checkout ${checkout}, which is ${count} ${count === 1 ? "commit" : "commits"} behind ${upstream} as of the last fetch. The new worktree is usable. Before you make the next worktree, update that checkout. This command keeps uncommitted work:\ngit -C ${shellQuote(checkout)} pull --no-rebase --ff-only\nIf the command fails, leave that checkout as it is and tell the user.`;
+  };
 
   pi.on("tool_call", (event, ctx) => {
     if (isToolCallEventType<typeof subagentToolName, SubagentInput>(subagentToolName, event)) {
@@ -342,9 +351,10 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
       }
 
       const { path, stderr } = action === "new" ? await createWorktree({ name, from, cwd, signal }) : checkoutOf(await run(["open", ...named]));
+      const notice = action === "new" ? await oldCheckoutNotice({ cwd, signal }) : "";
       const guidance = `Work in ${path}: use absolute paths with read/edit/write. Prefix each bash command with this line, quoted for the shell:\ncd ${shellQuote(path)} &&`;
       return {
-        content: [{ type: "text", text: [path, stderr, guidance].filter(Boolean).join("\n") }],
+        content: [{ type: "text", text: [path, stderr, notice, guidance].filter(Boolean).join("\n") }],
         details: { action, path },
       };
     },
