@@ -1,7 +1,7 @@
 import type { ExecResult, ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildCommand, registerWorkfree, toolName } from "./extension.ts";
@@ -90,6 +90,17 @@ test("new runs wf new --open with an optional name in the session directory or r
   ]);
 });
 
+test("new with from passes the ref as the value of --from, also when the ref starts with a dash", async () => {
+  const f = fixture();
+  f.responses.set("new", ok("/w/r.worktrees/x\n"));
+  await f.run({ action: "new", name: "feature", from: "origin/main" });
+  await f.run({ action: "new", from: "--keep-changes" });
+  expect(f.wfCalls().map((call) => call.args)).toEqual([
+    ["new", "--open", "--from=origin/main", "--", "feature"],
+    ["new", "--open", "--from=--keep-changes"],
+  ]);
+});
+
 test("new returns the absolute path and how to work in it", async () => {
   const f = fixture();
   f.responses.set("new", ok("/w/r.worktrees/x\n"));
@@ -120,6 +131,13 @@ test("offload and force with new or open fail before wf runs", async () => {
   const f = fixture();
   await expect(f.run({ action: "new", offload: true })).rejects.toThrow("only to close");
   await expect(f.run({ action: "open", name: "x", force: true })).rejects.toThrow("only to close");
+  expect(f.wfCalls()).toEqual([]);
+});
+
+test("from with open or close fails before wf runs", async () => {
+  const f = fixture();
+  await expect(f.run({ action: "open", name: "x", from: "origin/main" })).rejects.toThrow("from applies only to new");
+  await expect(f.run({ action: "close", name: "x", from: "origin/main" })).rejects.toThrow("from applies only to new");
   expect(f.wfCalls()).toEqual([]);
 });
 
@@ -407,7 +425,7 @@ test("the tool runs the package's target/release/wf, puts its folder first on PA
   const built = fixture();
   expect(process.env.PATH?.split(":")[0]).toBe(releaseDirectory);
   await built.run({ action: "new" });
-  expect(built.calls.map((call) => call.command)).toEqual([bin]);
+  expect(built.calls.map((call) => call.command)).toEqual([bin, "git"]);
 });
 
 test("the build command enters the package root in zsh and runs the manifest's pi.compile", () => {
@@ -417,21 +435,20 @@ test("the build command enters the package root in zsh and runs the manifest's p
   expect(compile).toBe(manifest.pi.compile.join(" "));
 });
 
-test("new then close a worktree in a temporary repository with the binary that pi.compile builds", async () => {
+async function realFixture() {
   const packageRoot = dirname(import.meta.dir);
   const manifest: { pi: { compile: string[] } } = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
   const [compiler, ...compileArgs] = manifest.pi.compile;
   execFileSync(compiler, compileArgs, { cwd: packageRoot, stdio: "ignore" });
 
-  const integration = join(scratch, "integration");
-  rmSync(integration, { recursive: true, force: true });
+  const integration = realpathSync(mkdtempSync(join(scratch, "integration-")));
   const repo = join(integration, "repo");
   mkdirSync(repo, { recursive: true });
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main");
   writeFileSync(join(repo, "a.txt"), "a\n");
   git("add", "a.txt");
-  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a");
+  git("commit", "-q", "-m", "a");
 
   const wfHome = join(integration, "home");
   mkdirSync(wfHome);
@@ -448,16 +465,81 @@ test("new then close a worktree in a temporary repository with the binary that p
   registerWorkfree(pi as unknown as ExtensionAPI, { packageRoot });
   const ctx = { cwd: repo, hasUI: false, ui: { confirm: async () => false } } as unknown as ExtensionToolContext;
   const run = (input: Record<string, unknown>) => tools[0].execute("call", input, undefined, undefined, ctx);
-  try {
-    const created = await run({ action: "new", name: "pi-test" });
-    const path = created.details as { path: string };
-    expect(path.path).toEndWith(join("repo.worktrees", "pi-test"));
-    expect(existsSync(path.path)).toBe(true);
-    writeFileSync(join(path.path, "dirty.txt"), "dirty\n");
-    const closed = await run({ action: "close", name: "pi-test" });
-    expect(existsSync(path.path)).toBe(false);
-    expect(text(closed)).toContain("checkpoint");
-  } finally {
-    rmSync(integration, { recursive: true, force: true });
+  return { repo, git, run };
+}
+
+test("new then close a worktree in a temporary repository with the binary that pi.compile builds", async () => {
+  const { run } = await realFixture();
+  const created = await run({ action: "new", name: "pi-test" });
+  const path = created.details as { path: string };
+  expect(path.path).toEndWith(join("repo.worktrees", "pi-test"));
+  expect(existsSync(path.path)).toBe(true);
+  writeFileSync(join(path.path, "dirty.txt"), "dirty\n");
+  const closed = await run({ action: "close", name: "pi-test" });
+  expect(existsSync(path.path)).toBe(false);
+  expect(text(closed)).toContain("checkpoint");
+}, 600_000);
+
+test("new with from starts the branch at that ref, and refuses an existing branch and a value that is not a commit", async () => {
+  const { repo, git, run } = await realFixture();
+  git("commit", "-q", "--allow-empty", "-m", "b");
+  const { path } = (await run({ action: "new", name: "feature", from: "main~1" })).details as { path: string };
+  expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: path, encoding: "utf8" }).trim()).toBe(git("rev-parse", "main~1"));
+  git("branch", "existing");
+  await expect(run({ action: "new", name: "existing", from: "main" })).rejects.toThrow("branch existing already exists; --from works only for a new branch");
+  for (const from of ["missing", "--detach", "-h"]) {
+    await expect(run({ action: "new", name: "refused", from })).rejects.toThrow(`--from ${from} is not a commit, branch or tag`);
   }
+  expect(existsSync(join(`${repo}.worktrees`, "refused"))).toBe(false);
+}, 600_000);
+
+test("new tells how to update the checkout that it copied when that checkout is behind its upstream, also with from, and the update keeps uncommitted work", async () => {
+  const { repo, git, run } = await realFixture();
+  const other = join(dirname(repo), "other");
+  const update = `git -C '${repo}' pull --no-rebase --ff-only --no-autostash`;
+  const notice = (count: string) => [
+    `Notice: wf copied files from the checkout ${repo}, which is ${count} behind origin/main as of the last fetch. The new worktree is usable. Before you make the next worktree, update that checkout. This command keeps uncommitted work:`,
+    update,
+    "If the command fails, leave that checkout as it is and tell the user.",
+  ].join("\n");
+  const upstreamCommit = () => {
+    git("-C", other, "commit", "-q", "--allow-empty", "-m", "upstream");
+    git("-C", other, "push", "-q", "origin", "main");
+    git("fetch", "-q");
+  };
+  expect(text(await run({ action: "new", name: "without-upstream" }))).not.toContain("Notice:");
+  git("clone", "-q", "--bare", repo, join(dirname(repo), "origin.git"));
+  git("remote", "add", "origin", join(dirname(repo), "origin.git"));
+  git("fetch", "-q");
+  git("branch", "-q", "--set-upstream-to", "origin/main");
+  git("clone", "-q", join(dirname(repo), "origin.git"), other);
+
+  upstreamCommit();
+  const old = await run({ action: "new", name: "old" });
+  expect(text(old)).toContain(notice("1 commit"));
+  expect(text(old).split("\n").at(-1)).toBe(`cd '${repo}.worktrees/old' &&`);
+  upstreamCommit();
+  expect(text(await run({ action: "new", name: "current", from: "origin/main" }))).toContain(notice("2 commits"));
+  expect(git("rev-parse", "current")).toBe(git("rev-parse", "origin/main"));
+  expect(text(await run({ action: "open", name: "old" }))).not.toContain("Notice:");
+  expect(text(await run({ action: "new", name: "from-worktree", repo: `${repo}.worktrees/old` }))).not.toContain("Notice:");
+
+  git("checkout", "-q", "--detach");
+  expect(text(await run({ action: "new", name: "detached" }))).not.toContain("Notice:");
+  git("checkout", "-q", "main");
+  git("config", "pull.rebase", "true");
+  git("config", "merge.autoStash", "true");
+
+  writeFileSync(join(repo, "a.txt"), "edited\n");
+  execFileSync("/bin/zsh", ["-c", update], { stdio: "ignore" });
+  expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("edited\n");
+  expect(git("rev-parse", "main")).toBe(git("rev-parse", "origin/main"));
+  expect(text(await run({ action: "new", name: "after-update" }))).not.toContain("Notice:");
+
+  writeFileSync(join(other, "a.txt"), "upstream\n");
+  git("-C", other, "add", "a.txt");
+  upstreamCommit();
+  expect(() => execFileSync("/bin/zsh", ["-c", update], { stdio: "ignore" })).toThrow();
+  expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("edited\n");
+  expect(git("stash", "list")).toBe("");
 }, 600_000);
