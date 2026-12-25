@@ -496,7 +496,7 @@ test("new with from starts the branch at that ref, and refuses an existing branc
 test("new tells how to update the checkout that it copied when that checkout is behind its upstream, also with from, and the update keeps uncommitted work", async () => {
   const { repo, git, run } = await realFixture();
   const other = join(dirname(repo), "other");
-  const update = `git -C '${repo}' pull --no-rebase --ff-only`;
+  const update = `git -C '${repo}' pull --no-rebase --ff-only --no-autostash`;
   const notice = (count: string) => [
     `Notice: wf copied files from the checkout ${repo}, which is ${count} behind origin/main as of the last fetch. The new worktree is usable. Before you make the next worktree, update that checkout. This command keeps uncommitted work:`,
     update,
@@ -528,10 +528,18 @@ test("new tells how to update the checkout that it copied when that checkout is 
   expect(text(await run({ action: "new", name: "detached" }))).not.toContain("Notice:");
   git("checkout", "-q", "main");
   git("config", "pull.rebase", "true");
+  git("config", "merge.autoStash", "true");
 
   writeFileSync(join(repo, "a.txt"), "edited\n");
   execFileSync("/bin/zsh", ["-c", update], { stdio: "ignore" });
   expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("edited\n");
   expect(git("rev-parse", "main")).toBe(git("rev-parse", "origin/main"));
   expect(text(await run({ action: "new", name: "after-update" }))).not.toContain("Notice:");
+
+  writeFileSync(join(other, "a.txt"), "upstream\n");
+  git("-C", other, "add", "a.txt");
+  upstreamCommit();
+  expect(() => execFileSync("/bin/zsh", ["-c", update], { stdio: "ignore" })).toThrow();
+  expect(readFileSync(join(repo, "a.txt"), "utf8")).toBe("edited\n");
+  expect(git("stash", "list")).toBe("");
 }, 600_000);

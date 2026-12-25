@@ -27,7 +27,7 @@ Warnings are errors. If you keep a lint, suppress it at the site and give the re
 
 - `src/lib.rs`: unit tests in its `tests` module.
 - `tests/`: integration tests that run the `wf` binary, one file for each feature, for example `tests/offload.rs` and `tests/wf_ignore.rs`.
-- `pi/extension.test.ts`: tests for the Pi extension. One test builds `wf` and makes and closes a worktree.
+- `pi/extension.test.ts`: tests for the Pi extension. Some tests build `wf` and use real worktrees.
 
 Each test makes its own temporary repository. A test must never use an existing checkout.
 

@@ -279,7 +279,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     const names = await pi.exec("git", ["rev-parse", "--show-toplevel", "--abbrev-ref", "@{upstream}"], { cwd, signal });
     if (names.code !== 0) return "";
     const [checkout, upstream] = names.stdout.split("\n");
-    return `Notice: wf copied files from the checkout ${checkout}, which is ${count} ${count === 1 ? "commit" : "commits"} behind ${upstream} as of the last fetch. The new worktree is usable. Before you make the next worktree, update that checkout. This command keeps uncommitted work:\ngit -C ${shellQuote(checkout)} pull --no-rebase --ff-only\nIf the command fails, leave that checkout as it is and tell the user.`;
+    return `Notice: wf copied files from the checkout ${checkout}, which is ${count} ${count === 1 ? "commit" : "commits"} behind ${upstream} as of the last fetch. The new worktree is usable. Before you make the next worktree, update that checkout. This command keeps uncommitted work:\ngit -C ${shellQuote(checkout)} pull --no-rebase --ff-only --no-autostash\nIf the command fails, leave that checkout as it is and tell the user.`;
   };
 
   pi.on("tool_call", (event, ctx) => {
