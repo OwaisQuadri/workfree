@@ -14,6 +14,7 @@ Otherwise, work in the current checkout.
 
 ## Use
 - Create: wf tool, action `new`, `name` = branch name. Omit `name` to get a generated `wf/<id>` branch. The name of an existing branch checks out that branch. A new branch starts clean, without the uncommitted work of the current checkout.
+- For a new branch, run `git fetch` in the repository first. Then pass the base that you want as `from`, such as `origin/main`. Without `from`, the branch starts at the commit of the current checkout, which can be old. wf refuses `from` for an existing branch.
 - Open an existing worktree again: action `open`, `name` = branch or folder name.
 - To see all worktrees and their sizes, run `wf list` in bash. To see the space saved, run `wf status` in bash.
 

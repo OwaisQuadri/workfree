@@ -1,7 +1,7 @@
 import type { ExecResult, ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { buildCommand, registerWorkfree, toolName } from "./extension.ts";
@@ -90,6 +90,17 @@ test("new runs wf new --open with an optional name in the session directory or r
   ]);
 });
 
+test("new with from passes the ref as the value of --from, also when the ref starts with a dash", async () => {
+  const f = fixture();
+  f.responses.set("new", ok("/w/r.worktrees/x\n"));
+  await f.run({ action: "new", name: "feature", from: "origin/main" });
+  await f.run({ action: "new", from: "--keep-changes" });
+  expect(f.wfCalls().map((call) => call.args)).toEqual([
+    ["new", "--open", "--from=origin/main", "--", "feature"],
+    ["new", "--open", "--from=--keep-changes"],
+  ]);
+});
+
 test("new returns the absolute path and how to work in it", async () => {
   const f = fixture();
   f.responses.set("new", ok("/w/r.worktrees/x\n"));
@@ -120,6 +131,13 @@ test("offload and force with new or open fail before wf runs", async () => {
   const f = fixture();
   await expect(f.run({ action: "new", offload: true })).rejects.toThrow("only to close");
   await expect(f.run({ action: "open", name: "x", force: true })).rejects.toThrow("only to close");
+  expect(f.wfCalls()).toEqual([]);
+});
+
+test("from with open or close fails before wf runs", async () => {
+  const f = fixture();
+  await expect(f.run({ action: "open", name: "x", from: "origin/main" })).rejects.toThrow("from applies only to new");
+  await expect(f.run({ action: "close", name: "x", from: "origin/main" })).rejects.toThrow("from applies only to new");
   expect(f.wfCalls()).toEqual([]);
 });
 
@@ -417,21 +435,20 @@ test("the build command enters the package root in zsh and runs the manifest's p
   expect(compile).toBe(manifest.pi.compile.join(" "));
 });
 
-test("new then close a worktree in a temporary repository with the binary that pi.compile builds", async () => {
+async function realFixture() {
   const packageRoot = dirname(import.meta.dir);
   const manifest: { pi: { compile: string[] } } = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
   const [compiler, ...compileArgs] = manifest.pi.compile;
   execFileSync(compiler, compileArgs, { cwd: packageRoot, stdio: "ignore" });
 
-  const integration = join(scratch, "integration");
-  rmSync(integration, { recursive: true, force: true });
+  const integration = realpathSync(mkdtempSync(join(scratch, "integration-")));
   const repo = join(integration, "repo");
   mkdirSync(repo, { recursive: true });
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main");
   writeFileSync(join(repo, "a.txt"), "a\n");
   git("add", "a.txt");
-  git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a");
+  git("commit", "-q", "-m", "a");
 
   const wfHome = join(integration, "home");
   mkdirSync(wfHome);
@@ -448,16 +465,30 @@ test("new then close a worktree in a temporary repository with the binary that p
   registerWorkfree(pi as unknown as ExtensionAPI, { packageRoot });
   const ctx = { cwd: repo, hasUI: false, ui: { confirm: async () => false } } as unknown as ExtensionToolContext;
   const run = (input: Record<string, unknown>) => tools[0].execute("call", input, undefined, undefined, ctx);
-  try {
-    const created = await run({ action: "new", name: "pi-test" });
-    const path = created.details as { path: string };
-    expect(path.path).toEndWith(join("repo.worktrees", "pi-test"));
-    expect(existsSync(path.path)).toBe(true);
-    writeFileSync(join(path.path, "dirty.txt"), "dirty\n");
-    const closed = await run({ action: "close", name: "pi-test" });
-    expect(existsSync(path.path)).toBe(false);
-    expect(text(closed)).toContain("checkpoint");
-  } finally {
-    rmSync(integration, { recursive: true, force: true });
+  return { repo, git, run };
+}
+
+test("new then close a worktree in a temporary repository with the binary that pi.compile builds", async () => {
+  const { run } = await realFixture();
+  const created = await run({ action: "new", name: "pi-test" });
+  const path = created.details as { path: string };
+  expect(path.path).toEndWith(join("repo.worktrees", "pi-test"));
+  expect(existsSync(path.path)).toBe(true);
+  writeFileSync(join(path.path, "dirty.txt"), "dirty\n");
+  const closed = await run({ action: "close", name: "pi-test" });
+  expect(existsSync(path.path)).toBe(false);
+  expect(text(closed)).toContain("checkpoint");
+}, 600_000);
+
+test("new with from starts the branch at that ref, and refuses an existing branch and a value that is not a commit", async () => {
+  const { repo, git, run } = await realFixture();
+  git("commit", "-q", "--allow-empty", "-m", "b");
+  const { path } = (await run({ action: "new", name: "feature", from: "main~1" })).details as { path: string };
+  expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: path, encoding: "utf8" }).trim()).toBe(git("rev-parse", "main~1"));
+  git("branch", "existing");
+  await expect(run({ action: "new", name: "existing", from: "main" })).rejects.toThrow("branch existing already exists; --from works only for a new branch");
+  for (const from of ["missing", "--detach", "-h"]) {
+    await expect(run({ action: "new", name: "refused", from })).rejects.toThrow(`--from ${from} is not a commit, branch or tag`);
   }
+  expect(existsSync(join(`${repo}.worktrees`, "refused"))).toBe(false);
 }, 600_000);

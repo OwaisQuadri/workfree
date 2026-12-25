@@ -12,6 +12,7 @@ const parameters = Type.Object({
   action: StringEnum(["new", "open", "close"] as const),
   name: Type.Optional(Type.String({ description: "new: branch name. open and close: branch or folder name." })),
   repo: Type.Optional(Type.String({ description: "Absolute path inside the repository. Default: the session directory." })),
+  from: Type.Optional(Type.String({ description: "new only: the ref where the new branch starts, such as origin/main. Run git fetch first. Default: the commit of the current checkout." })),
   offload: Type.Optional(Type.Boolean({ description: "close only: push the branch and delete it locally." })),
   force: Type.Optional(Type.Boolean({ description: "close only: discard uncommitted work. Closes without a question. Say in your report what you closed and why." })),
 });
@@ -268,8 +269,8 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     if (result.code !== 0) throw new Error(result.stderr.trim() || `wf exited with code ${result.code}`);
     return result;
   };
-  const createWorktree = async ({ name, cwd, signal, isKeepingChanges }: { name?: string; cwd: string; signal?: AbortSignal; isKeepingChanges?: boolean }) => {
-    return checkoutOf(await runWf({ args: ["new", "--open", ...(isKeepingChanges ? ["--keep-changes"] : []), ...(name ? ["--", name] : [])], cwd, signal }));
+  const createWorktree = async ({ name, from, cwd, signal, isKeepingChanges }: { name?: string; from?: string; cwd: string; signal?: AbortSignal; isKeepingChanges?: boolean }) => {
+    return checkoutOf(await runWf({ args: ["new", "--open", ...(isKeepingChanges ? ["--keep-changes"] : []), ...(from ? [`--from=${from}`] : []), ...(name ? ["--", name] : [])], cwd, signal }));
   };
 
   pi.on("tool_call", (event, ctx) => {
@@ -320,8 +321,9 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
     promptGuidelines: [`Use the ${toolName} tool, not bash, for wf new, wf open and wf close; use bash for wf list and wf status.`],
     parameters,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const { action, name } = params;
+      const { action, name, from } = params;
       if (action !== "close" && (params.offload || params.force)) throw new Error("offload and force apply only to close");
+      if (action !== "new" && from) throw new Error("from applies only to new");
       if (action !== "new" && !name) throw new Error(`${action} needs a name`);
       const cwd = params.repo ?? ctx.cwd;
       const run = (args: string[]) => runWf({ args, cwd, signal });
@@ -339,7 +341,7 @@ export function registerWorkfree(pi: ExtensionAPI, { packageRoot }: { packageRoo
         };
       }
 
-      const { path, stderr } = action === "new" ? await createWorktree({ name, cwd, signal }) : checkoutOf(await run(["open", ...named]));
+      const { path, stderr } = action === "new" ? await createWorktree({ name, from, cwd, signal }) : checkoutOf(await run(["open", ...named]));
       const guidance = `Work in ${path}: use absolute paths with read/edit/write. Prefix each bash command with this line, quoted for the shell:\ncd ${shellQuote(path)} &&`;
       return {
         content: [{ type: "text", text: [path, stderr, guidance].filter(Boolean).join("\n") }],
